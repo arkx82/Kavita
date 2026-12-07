@@ -74,7 +74,7 @@ jobs:
         run: dotnet tool install -g Swashbuckle.AspNetCore.Cli
 
       - name: Build Kavita package
-        run: ./build.sh ${{ matrix.rid }}
+        run: ./gds-build.sh ${{ matrix.rid }}
 
       # Across to publish-release, and no further. These are a hundred and ten
       # megabytes each and they are not the product -- the GitHub release below
