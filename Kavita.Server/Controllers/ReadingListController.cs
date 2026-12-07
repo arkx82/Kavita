@@ -1,6 +1,7 @@
 ﻿using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Hangfire;
 using Kavita.API.Attributes;
@@ -19,6 +20,7 @@ using Kavita.Models.DTOs.ReadingLists;
 using Kavita.Models.DTOs.ReadingLists.Request;
 using Kavita.Models.DTOs.SignalR;
 using Kavita.Models.Entities.Enums;
+using Kavita.Models.Images;
 using Kavita.Server.Attributes;
 using Kavita.Server.Extensions;
 using Kavita.Services.Reading;
@@ -33,6 +35,7 @@ public class ReadingListController(
     IReadingListService readingListService,
     ILocalizationService localizationService,
     ICblExportService  cblExportService,
+    ICompositeCoverService compositeCoverService,
     IEventHub eventHub)
     : BaseApiController
 {
@@ -273,7 +276,7 @@ public class ReadingListController(
     public async Task<ActionResult<ReadingListDto>> UpdateList(UpdateReadingListDto dto)
     {
         var ct = HttpContext.RequestAborted;
-        var readingList = await unitOfWork.ReadingListRepository.GetReadingListByIdAsync(dto.ReadingListId, ReadingListIncludes.Tags, ct: ct);
+        var readingList = await unitOfWork.ReadingListRepository.GetReadingListByIdAsync(dto.ReadingListId, ReadingListIncludes.Tags | ReadingListIncludes.CoverImageFile, ct: ct);
         if (readingList == null) return BadRequest(await localizationService.TranslateAsync(UserId, "reading-list-doesnt-exist"));
 
         var user = await readingListService.UserHasReadingListAccess(readingList.Id, Username!);
@@ -284,7 +287,7 @@ public class ReadingListController(
 
         try
         {
-            await readingListService.UpdateReadingList(readingList, dto);
+            await readingListService.UpdateReadingList(UserId, readingList, dto);
             await eventHub.SendMessageAsync(MessageFactory.ReadingListUpdated,
                 MessageFactory.ReadingListUpdatedEvent(readingList.Id), false, ct);
         }
@@ -314,11 +317,14 @@ public class ReadingListController(
 
         var readingList = user.ReadingLists.SingleOrDefault(l => l.Id == dto.ReadingListId);
         if (readingList == null) return BadRequest(await localizationService.TranslateAsync(UserId, "reading-list-doesnt-exist"));
+
+        if (!await unitOfWork.UserRepository.HasAccessToSeries(UserId, dto.SeriesId, ct))
+            return BadRequest(await localizationService.TranslateAsync(UserId, "series-doesnt-exist"));
         var chapterIdsForSeries =
             await unitOfWork.SeriesRepository.GetChapterIdsForSeriesAsync([dto.SeriesId], ct);
 
         // If there are adds, tell tracking this has been modified
-        if (await readingListService.AddChaptersToReadingList(dto.SeriesId, chapterIdsForSeries, readingList))
+        if (await readingListService.AddChaptersToReadingList(chapterIdsForSeries, readingList))
         {
             unitOfWork.ReadingListRepository.Update(readingList);
         }
@@ -328,7 +334,7 @@ public class ReadingListController(
             if (unitOfWork.HasChanges())
             {
                 await unitOfWork.CommitAsync(ct);
-                await readingListService.UpdateReadingListCoverImage(readingList);
+                await compositeCoverService.CreateIfMissingAsync(ImageKind.ReadingListCover, readingList.Id, ct);
                 await eventHub.SendMessageAsync(MessageFactory.ReadingListUpdated,
                     MessageFactory.ReadingListUpdatedEvent(readingList.Id), false, ct);
                 return Ok(await localizationService.TranslateAsync(UserId, "reading-list-updated"));
@@ -361,8 +367,9 @@ public class ReadingListController(
         var readingList = user.ReadingLists.SingleOrDefault(l => l.Id == dto.ReadingListId);
         if (readingList == null) return BadRequest(await localizationService.TranslateAsync(UserId, "reading-list-doesnt-exist"));
 
-        if (!await unitOfWork.UserRepository.HasAccessToSeries(UserId, dto.SeriesId, ct))
-            return NotFound();
+        if (!await unitOfWork.UserRepository.HasAccessToAllVolumes(UserId, dto.VolumeIds, ct) ||
+            !await unitOfWork.UserRepository.HasAccessToAllChapters(UserId, dto.ChapterIds, ct))
+            return BadRequest(await localizationService.TranslateAsync(UserId, "chapter-doesnt-exist"));
 
         var chapterIds = await unitOfWork.VolumeRepository.GetChapterIdsByVolumeIds(dto.SeriesId, dto.VolumeIds, ct);
         foreach (var chapterId in dto.ChapterIds)
@@ -371,7 +378,7 @@ public class ReadingListController(
         }
 
         // If there are adds, tell tracking this has been modified
-        if (await readingListService.AddChaptersToReadingList(dto.SeriesId, chapterIds, readingList))
+        if (await readingListService.AddChaptersToReadingList(chapterIds, readingList))
         {
             unitOfWork.ReadingListRepository.Update(readingList);
         }
@@ -381,7 +388,7 @@ public class ReadingListController(
             if (unitOfWork.HasChanges())
             {
                 await unitOfWork.CommitAsync(ct);
-                await readingListService.UpdateReadingListCoverImage(readingList);
+                await compositeCoverService.CreateIfMissingAsync(ImageKind.ReadingListCover, readingList.Id, ct);
                 await eventHub.SendMessageAsync(MessageFactory.ReadingListUpdated,
                     MessageFactory.ReadingListUpdatedEvent(readingList.Id), false, ct);
                 return Ok(await localizationService.TranslateAsync(UserId, "reading-list-updated"));
@@ -413,12 +420,15 @@ public class ReadingListController(
         var readingList = user.ReadingLists.SingleOrDefault(l => l.Id == dto.ReadingListId);
         if (readingList == null) return BadRequest(await localizationService.TranslateAsync(UserId, "reading-list-doesnt-exist"));
 
+        if (!await unitOfWork.UserRepository.HasAccessToSeries(UserId, dto.SeriesIds, ct))
+            return BadRequest(await localizationService.TranslateAsync(UserId, "series-doesnt-exist"));
+
         var ids = await unitOfWork.SeriesRepository.GetChapterIdWithSeriesIdForSeriesAsync(dto.SeriesIds.ToArray(), ct);
 
         foreach (var seriesId in ids.Keys)
         {
             // If there are adds, tell tracking this has been modified
-            if (await readingListService.AddChaptersToReadingList(seriesId, ids[seriesId], readingList))
+            if (await readingListService.AddChaptersToReadingList(ids[seriesId], readingList))
             {
                 unitOfWork.ReadingListRepository.Update(readingList);
             }
@@ -429,7 +439,7 @@ public class ReadingListController(
             if (unitOfWork.HasChanges())
             {
                 await unitOfWork.CommitAsync(ct);
-                await readingListService.UpdateReadingListCoverImage(readingList);
+                await compositeCoverService.CreateIfMissingAsync(ImageKind.ReadingListCover, readingList.Id, ct);
                 await eventHub.SendMessageAsync(MessageFactory.ReadingListUpdated,
                     MessageFactory.ReadingListUpdatedEvent(readingList.Id), false, ct);
                 return Ok(await localizationService.TranslateAsync(UserId, "reading-list-updated"));
@@ -456,11 +466,14 @@ public class ReadingListController(
         var readingList = user.ReadingLists.SingleOrDefault(l => l.Id == dto.ReadingListId);
         if (readingList == null) return BadRequest(await localizationService.TranslateAsync(UserId, "reading-list-doesnt-exist"));
 
+        if (!await unitOfWork.UserRepository.HasAccessToVolume(UserId, dto.VolumeId, ct))
+            return BadRequest(await localizationService.TranslateAsync(UserId, "volume-doesnt-exist"));
+
         var chapterIdsForVolume =
             (await unitOfWork.ChapterRepository.GetChaptersAsync(dto.VolumeId, ct: ct)).Select(c => c.Id).ToList();
 
         // If there are adds, tell tracking this has been modified
-        if (await readingListService.AddChaptersToReadingList(dto.SeriesId, chapterIdsForVolume, readingList))
+        if (await readingListService.AddChaptersToReadingList(chapterIdsForVolume, readingList))
         {
             unitOfWork.ReadingListRepository.Update(readingList);
         }
@@ -470,7 +483,7 @@ public class ReadingListController(
             if (unitOfWork.HasChanges())
             {
                 await unitOfWork.CommitAsync(ct);
-                await readingListService.UpdateReadingListCoverImage(readingList);
+                await compositeCoverService.CreateIfMissingAsync(ImageKind.ReadingListCover, readingList.Id, ct);
                 await eventHub.SendMessageAsync(MessageFactory.ReadingListUpdated,
                     MessageFactory.ReadingListUpdatedEvent(readingList.Id), false, ct);
                 return Ok(await localizationService.TranslateAsync(UserId, "reading-list-updated"));
@@ -497,8 +510,11 @@ public class ReadingListController(
         var readingList = user.ReadingLists.SingleOrDefault(l => l.Id == dto.ReadingListId);
         if (readingList == null) return BadRequest(await localizationService.TranslateAsync(UserId, "reading-list-doesnt-exist"));
 
+        if (!await unitOfWork.UserRepository.HasAccessToChapter(UserId, dto.ChapterId, ct))
+            return BadRequest(await localizationService.TranslateAsync(UserId, "chapter-doesnt-exist"));
+
         // If there are adds, tell tracking this has been modified
-        if (await readingListService.AddChaptersToReadingList(dto.SeriesId, new List<int>() { dto.ChapterId }, readingList))
+        if (await readingListService.AddChaptersToReadingList(new List<int>() { dto.ChapterId }, readingList))
         {
             unitOfWork.ReadingListRepository.Update(readingList);
         }
@@ -508,7 +524,7 @@ public class ReadingListController(
             if (unitOfWork.HasChanges())
             {
                 await unitOfWork.CommitAsync(ct);
-                await readingListService.UpdateReadingListCoverImage(readingList);
+                await compositeCoverService.CreateIfMissingAsync(ImageKind.ReadingListCover, readingList.Id, ct);
                 await eventHub.SendMessageAsync(MessageFactory.ReadingListUpdated,
                     MessageFactory.ReadingListUpdatedEvent(readingList.Id), false, ct);
                 return Ok(await localizationService.TranslateAsync(UserId, "reading-list-updated"));
@@ -680,6 +696,7 @@ public class ReadingListController(
     /// <param name="readingListId"></param>
     /// <returns></returns>
     [HttpGet("info")]
+    [ReadingListAccess]
     [ResponseCache(CacheProfileName = ResponseCacheProfiles.Hour, VaryByQueryKeys = ["readingListId"])]
     public async Task<ActionResult<ReadingListInfoDto?>> GetReadingListInfo(int readingListId)
     {
@@ -725,7 +742,7 @@ public class ReadingListController(
     [DisallowRole(PolicyConstants.ReadOnlyRole)]
     public ActionResult RegenerateCover([FromQuery] int readingListId)
     {
-        BackgroundJob.Enqueue(() => readingListService.GenerateReadingListCoverImage(readingListId, true));
+        BackgroundJob.Enqueue(() => compositeCoverService.RefreshAsync(ImageKind.ReadingListCover, readingListId, true, CancellationToken.None));
 
         return Ok();
     }

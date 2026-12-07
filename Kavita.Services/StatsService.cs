@@ -5,18 +5,23 @@ using System.Globalization;
 using System.Linq;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Flurl.Http;
 using Kavita.API.Database;
 using Kavita.API.Repositories;
 using Kavita.API.Services;
+using Kavita.API.Services.Kobo;
 using Kavita.API.Services.Plus;
 using Kavita.Common;
 using Kavita.Common.EnvironmentInfo;
 using Kavita.Common.Extensions;
 using Kavita.Common.Helpers;
 using Kavita.Database;
+using Kavita.Models.DTOs.KavitaPlus.License;
+using Kavita.Models.DTOs.Kobo;
+using Kavita.Models.DTOs.Settings;
 using Kavita.Models.DTOs.Stats;
 using Kavita.Models.DTOs.Stats.V3;
 using Kavita.Models.Entities;
@@ -43,12 +48,18 @@ public class StatsService : IStatsService
     private readonly UserManager<AppUser> _userManager;
     private readonly IEmailService _emailService;
     private readonly ICacheService _cacheService;
+    private readonly IKepubifyConverterService _kepubifyConverterService;
+    private readonly IStatisticService _statisticService;
+
     private readonly string _apiUrl;
     private const string ApiKey = "MsnvA2DfQqxSK5jh"; // It's not important this is public, just a way to keep bots from hitting the API willy-nilly
+    private const string RedactedKoboModel = "Redacted";
+    private static readonly Regex KoboModelPattern = new(@"^Kobo [A-Za-z0-9 ]{1,32}$", RegexOptions.None, TimeSpan.FromMilliseconds(100));
 
     public StatsService(ILogger<StatsService> logger, IUnitOfWork unitOfWork, DataContext context,
         ILicenseService licenseService, UserManager<AppUser> userManager, IEmailService emailService,
-        ICacheService cacheService, IHostEnvironment environment)
+        ICacheService cacheService, IKepubifyConverterService kepubifyConverterService,
+        IStatisticService statisticService, IHostEnvironment environment)
     {
         _logger = logger;
         _unitOfWork = unitOfWork;
@@ -57,6 +68,8 @@ public class StatsService : IStatsService
         _userManager = userManager;
         _emailService = emailService;
         _cacheService = cacheService;
+        _kepubifyConverterService = kepubifyConverterService;
+        _statisticService = statisticService;
 
         FlurlConfiguration.ConfigureClientForUrl(Configuration.StatsApiUrl);
 
@@ -142,6 +155,7 @@ public class StatsService : IStatsService
             InstallId = serverSettings.InstallId,
             KavitaVersion = serverSettings.InstallVersion,
             IsDocker = OsInfo.IsDocker,
+            IsWindows = OperatingSystem.IsWindows(),
             FirstInstallDate = serverSettings.FirstInstallDate,
             FirstInstallVersion = serverSettings.FirstInstallVersion
         };
@@ -237,6 +251,105 @@ public class StatsService : IStatsService
                 .Count());
     }
 
+    private async Task<Dictionary<int, List<KoboDeviceStatV3>>> GetKoboDevicesByUser()
+    {
+        // Read the rows directly, GetDeviceProfile hides the steps when the admin turned image processing off
+        var profiles = await _context.KoboDeviceProfile
+            .Select(p => new
+            {
+                p.AppUserId,
+                Device = new KoboDeviceStatV3
+                {
+                    Model = p.KoboModelId,
+                    Preset = p.Preset,
+                    IsGreyscale = p.IsGreyscale,
+                    Quality = p.ImageSteps.Quality,
+                    AutoContrast = p.ImageSteps.AutoContrast,
+                    BlackLevel = p.ImageSteps.BlackLevel,
+                    CropMargins = p.ImageSteps.CropMargins,
+                    Spreads = p.ImageSteps.Spreads,
+                    GammaSet = p.ImageSteps.Gamma != null,
+                    Upscale = p.ImageSteps.AllowUpscale,
+                    ReadingDirectionOverride = p.ReadingDirectionOverride
+                }
+            })
+            .ToListAsync();
+
+        return profiles
+            .GroupBy(p => p.AppUserId)
+            .ToDictionary(g => g.Key,
+                g => g.Select(p => p.Device with { Model = KoboModelForStats(p.Device.Model) }).ToList());
+    }
+
+    /// <summary>
+    /// The Kobo model to report. The header is client-supplied text, so anything that does not look like a model
+    /// name ("Kobo Libra 2") is sent as Redacted and never leaves the server. Null when no model was reported
+    /// </summary>
+    internal static string? KoboModelForStats(string? model)
+    {
+        if (string.IsNullOrWhiteSpace(model) || model.Equals("unknown", StringComparison.OrdinalIgnoreCase)) return null;
+
+        return KoboModelPattern.IsMatch(model) ? model : RedactedKoboModel;
+    }
+
+    private async Task<Dictionary<int, int>> CountMultiFileEpubChaptersByLibrary()
+    {
+        var sw = Stopwatch.StartNew();
+        var libraryIds = await _context.MangaFile
+            .Where(f => f.Format == MangaFormat.Epub)
+            .GroupBy(f => new { f.ChapterId, f.Chapter.Volume.Series.LibraryId })
+            .Where(g => g.Count() > 1)
+            .Select(g => g.Key.LibraryId)
+            .ToListAsync();
+        _logger.LogDebug("[StatsService] Counted {Count} multi-file epub chapters in {ElapsedMs} ms", libraryIds.Count, sw.ElapsedMilliseconds);
+
+        return libraryIds
+            .GroupBy(id => id)
+            .ToDictionary(g => g.Key, g => g.Count());
+    }
+
+    private async Task SetKavitaPlusState(ServerInfoV3Dto dto)
+    {
+        var licenseKey = (await _unitOfWork.SettingsRepository.GetSettingAsync(ServerSettingKey.LicenseKey)).Value;
+        if (string.IsNullOrEmpty(licenseKey))
+        {
+            dto.KavitaPlusState = KavitaPlusState.None;
+            return;
+        }
+
+        LicenseInfoDto? info;
+        try
+        {
+            info = await _licenseService.GetLicenseInfo();
+        }
+        catch (Exception)
+        {
+            info = null;
+        }
+
+        if (info == null)
+        {
+            dto.KavitaPlusState = KavitaPlusState.Unreachable;
+            return;
+        }
+
+        dto.KavitaPlusState = ToStatsKavitaPlusState(info.State);
+        dto.KavitaPlusIsFree = info.PriceAmount == null ? null : info.PriceAmount == 0;
+    }
+
+    internal static KavitaPlusState ToStatsKavitaPlusState(KavitaPlusSubscriptionState state)
+    {
+        return state switch
+        {
+            KavitaPlusSubscriptionState.Active => KavitaPlusState.Active,
+            KavitaPlusSubscriptionState.Cancelling => KavitaPlusState.Cancelling,
+            KavitaPlusSubscriptionState.Paused => KavitaPlusState.Paused,
+            KavitaPlusSubscriptionState.Expired => KavitaPlusState.Expired,
+            KavitaPlusSubscriptionState.Cancelled => KavitaPlusState.Expired,
+            _ => throw new ArgumentOutOfRangeException(nameof(state), state, null)
+        };
+    }
+
     private async Task<ServerInfoV3Dto> GetStatV3Payload()
     {
         var serverSettings = await _unitOfWork.SettingsRepository.GetSettingsDtoAsync();
@@ -252,6 +365,7 @@ public class StatsService : IStatsService
             NumOfCores = Math.Max(Environment.ProcessorCount, 1),
             DotnetVersion = Environment.Version.ToString(),
             OpdsEnabled = serverSettings.EnableOpds,
+            EnableFolderWatching = serverSettings.EnableFolderWatching,
             EncodeMediaAs = serverSettings.EncodeMediaAs,
             MatchedMetadataEnabled = mediaSettings.Enabled,
             OidcEnabled = !string.IsNullOrEmpty(serverSettings.OidcConfig.Authority),
@@ -279,6 +393,7 @@ public class StatsService : IStatsService
             dto.ActiveKavitaPlusSubscription = false;
         }
 
+        await SetKavitaPlusState(dto);
 
         // Find a random cbz/zip file and open it for reading
         await OpenRandomFile(dto);
@@ -297,6 +412,38 @@ public class StatsService : IStatsService
 
         #endregion
 
+        dto.MediaErrors = await _context.MediaError
+            .GroupBy(e => e.Reason)
+            .Select(g => new MediaErrorStatV3
+            {
+                Reason = g.Key,
+                Count = g.Count(),
+                DismissedCount = g.Count(e => e.IsDismissed)
+            })
+            .ToListAsync();
+
+        dto.KepubifyEnabled = serverSettings.EnableKepubify;
+        var kepubifyStatus = _kepubifyConverterService.Status;
+        if (kepubifyStatus.Status != KepubifyCheckStatus.Checking)
+        {
+            dto.KepubifySource = kepubifyStatus.Source;
+            dto.KepubifyOffReason = kepubifyStatus.Reason;
+        }
+
+        var koboDefaults = await _unitOfWork.SettingsRepository.GetKoboServerDefaultsAsync();
+        dto.KoboImageProcessingDisabled = koboDefaults.DisableImageProcessing;
+        dto.KoboDefaultsChanged = koboDefaults.ImageSteps != new KoboImageStepDto();
+
+        var clientTypes = await _statisticService.GetClientTypeBreakdown(DateTime.UtcNow.AddDays(-30));
+        dto.ClientDeviceTypes = clientTypes.Records
+            .Select(r => new ClientDeviceTypeStatV3 { ClientType = r.Value, ActiveCount = (int) r.Count })
+            .ToList();
+
+        var koboDevicesByUser = await GetKoboDevicesByUser();
+        dto.KoboDeviceCount = koboDevicesByUser.Values.Sum(d => d.Count);
+
+        var multiFileEpubChapters = await CountMultiFileEpubChaptersByLibrary();
+
         #region Libraries
         var allLibraries = (await _unitOfWork.LibraryRepository.GetLibrariesAsync(LibraryIncludes.Folders |
             LibraryIncludes.FileTypes | LibraryIncludes.ExcludePatterns | LibraryIncludes.AppUser)).ToList();
@@ -310,11 +457,21 @@ public class StatsService : IStatsService
             libDto.NumberOfFolders = library.Folders.Count;
             libDto.FileTypes = library.LibraryFileTypes.Select(s => s.FileTypeGroup).Distinct().ToList();
             libDto.UsingExcludePatterns = library.LibraryExcludePatterns.Any(p => !string.IsNullOrEmpty(p.Pattern));
-            libDto.UsingFolderWatching = library.FolderWatching;
+            libDto.UsingFolderWatching = library.FolderWatchMode != FolderWatchMode.Off; // TODO: Remove this once we finish the File Watcher rework
+            libDto.FolderWatchMode = library.FolderWatchMode;
+            libDto.FolderWatchMethod = serverSettings.EnableFolderWatching
+                ? library.FolderWatchState.WatchMethod(library.FolderWatchMode)
+                : FolderWatchMethod.Off;
             libDto.CreateCollectionsFromMetadata = library.ManageCollections;
             libDto.CreateReadingListsFromMetadata = library.ManageReadingLists;
             libDto.EnabledMetadata = library.EnableMetadata;
             libDto.LibraryType = library.Type;
+            libDto.LastScanDurationMs = library.ScanInfo.Normal?.DurationMs;
+            libDto.LastScanFolderCount = library.ScanInfo.Normal?.WalkedFolderCount;
+            libDto.LastScanListMs = library.ScanInfo.Normal?.ListMs;
+            libDto.LastScanWalkMs = library.ScanInfo.Normal?.WalkMs;
+            libDto.LastScanParseMs = library.ScanInfo.Normal?.ParseMs;
+            libDto.MultiFileEpubChapterCount = multiFileEpubChapters.GetValueOrDefault(library.Id);
 
             dto.Libraries.Add(libDto);
         }
@@ -331,8 +488,12 @@ public class StatsService : IStatsService
         var allUsers = await _unitOfWork.UserRepository.GetAllUsersAsync(AppUserIncludes.UserPreferences
                                                                          | AppUserIncludes.ReadingLists | AppUserIncludes.Bookmarks
                                                                          | AppUserIncludes.Collections | AppUserIncludes.Devices
-                                                                         | AppUserIncludes.Progress | AppUserIncludes.Ratings
+                                                                         | AppUserIncludes.Ratings
                                                                          | AppUserIncludes.SmartFilters | AppUserIncludes.WantToRead, false);
+        var lastReadTimes = await _context.AppUserProgresses
+            .GroupBy(p => p.AppUserId)
+            .Select(g => new { AppUserId = g.Key, LastReadTime = g.Max(p => p.LastModifiedUtc) })
+            .ToDictionaryAsync(x => x.AppUserId, x => x.LastReadTime);
         foreach (var user in allUsers)
         {
             var userDto = new UserStatV3
@@ -352,10 +513,7 @@ public class StatsService : IStatsService
                 ActiveTheme = user.UserPreferences.Theme.Name,
                 CollectionsCreatedCount = user.Collections.Count,
                 ReadingListsCreatedCount = user.ReadingLists.Count,
-                LastReadTime = user.Progresses
-                    .Select(p => p.LastModifiedUtc)
-                    .DefaultIfEmpty()
-                    .Max(),
+                LastReadTime = lastReadTimes.GetValueOrDefault(user.Id),
                 DevicePlatforms = user.Devices.Select(d => d.Platform).ToList(),
                 SeriesBookmarksCreatedCount = user.Bookmarks.Count,
                 SmartFilterCreatedCount = user.SmartFilters.Count,
@@ -363,8 +521,15 @@ public class StatsService : IStatsService
                 IsSharingProfile = user.UserPreferences.SocialPreferences.ShareProfile,
                 IsSharingAnnotations = user.UserPreferences.SocialPreferences.ShareAnnotations,
                 WantToReadSeriesCount = user.WantToRead.Count,
-                IdentityProvider = user.IdentityProvider
+                IdentityProvider = user.IdentityProvider,
+                KoboDevices = koboDevicesByUser.GetValueOrDefault(user.Id, [])
             };
+
+            if (userDto.KoboDevices.Count > 0)
+            {
+                userDto.KoboCreateOnDeckCollection = user.UserPreferences.KoboSyncPreferences.CreateOnDeckCollection;
+                userDto.KoboForwardToStore = user.UserPreferences.KoboSyncPreferences.ForwardToKoboStore;
+            }
 
             // Social Profile
             var activityData = await _context.AppUserReadingSession

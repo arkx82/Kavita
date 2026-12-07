@@ -35,7 +35,6 @@ public class OpdsService(
     IUnitOfWork unitOfWork,
     ILocalizationService localizationService,
     ISeriesService seriesService,
-    IDownloadService downloadService,
     IDirectoryService directoryService,
     IReaderService readerService,
     IEntityNamingService namingService,
@@ -238,7 +237,7 @@ public class OpdsService(
         var feed = CreateFeed(await localizationService.TranslateAsync(userId, "libraries"), $"{apiKey}/libraries", apiKey, prefix);
         SetFeedId(feed, "libraries");
 
-        // default: This needs pagination and the query can be optimized
+        // TODO: This needs pagination and the query can be optimized
 
         // Ensure libraries follow SideNav order
         var userSideNavStreams = await unitOfWork.UserRepository.GetSideNavStreams(userId, ct: ct);
@@ -656,6 +655,7 @@ public class OpdsService(
         var libraryType = await unitOfWork.LibraryRepository.GetLibraryTypeAsync(series.LibraryId, ct);
         var namingContext = await LocalizedNamingContext.CreateAsync( namingService, localizationService, userId, libraryType);
 
+        // TODO: Missing localization
         var feed = CreateFeed($"{series.Name} - Volume {volume.Name}",
             $"{apiKey}/series/{seriesId}/volume/{volumeId}", apiKey, prefix);
         SetFeedId(feed, $"series-{series.Id}-volume-{volume.Id}");
@@ -1102,7 +1102,7 @@ public class OpdsService(
 
         var file = chapter.Files.First();
         // We know chapters can only contain files from the same format so this is fine
-        var fileType = downloadService.GetContentTypeFromFile(file.FilePath);
+        var fileType = DownloadService.GetContentTypeFromFile(file.FilePath);
         // This isn't really file, as it is wrong. But the filename isn't truly used by the api, see OpdsController.DownloadFile
         // So it's good enough
         var filename = Uri.EscapeDataString(Path.GetFileName(file.FilePath));
@@ -1203,7 +1203,7 @@ public class OpdsService(
 
         var file = chapter.Files.First();
         // We know chapters can only contain files from the same format so this is fine
-        var fileType = downloadService.GetContentTypeFromFile(file.FilePath);
+        var fileType = DownloadService.GetContentTypeFromFile(file.FilePath);
         // This isn't really file, as it is wrong. But the filename isn't truly used by the api, see OpdsController.DownloadFile
         // So it's good enough
         var filename = Uri.EscapeDataString(Path.GetFileName(file.FilePath));

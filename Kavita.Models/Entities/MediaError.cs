@@ -1,7 +1,10 @@
 ﻿using System;
+using Kavita.Common.Extensions;
+using Kavita.Models.Entities.Enums;
 using Kavita.Models.Entities.Interfaces;
 
 namespace Kavita.Models.Entities;
+#nullable enable
 
 /// <summary>
 /// Represents issues found during scanning or interacting with media. For example) Can't open file, corrupt media, missing content in epub.
@@ -16,15 +19,27 @@ public class MediaError : IEntityDate
     /// <summary>
     /// Full Filepath to the file that has some issue
     /// </summary>
-    public required string FilePath { get; set; }
-    /// <summary>
-    /// Developer defined string
-    /// </summary>
-    public string Comment { get; set; }
+    public required string FilePath { get; set => field = value.NormalizePath(); }
     /// <summary>
     /// Exception message
     /// </summary>
     public string Details { get; set; }
+    public long? Bytes { get; set; }
+    /// <summary>
+    /// Set when the scanner recorded the file. The scanner treats its rows as known files while the size and write time match
+    /// </summary>
+    public int? LibraryId { get; set; }
+    public Library? Library { get; set; }
+    public DateTime? FileLastWriteTimeUtc { get; set; }
+    public int? SeriesId { get; set; }
+    public Series? Series { get; set; }
+    public MediaErrorProducer Producer { get; set; }
+    public MediaErrorReason Reason { get; set; }
+    /// <summary>
+    /// Last time the file failed
+    /// </summary>
+    public DateTime LastSeenUtc { get; set; }
+    public bool IsDismissed { get; set; }
     public DateTime Created { get; set; }
     public DateTime LastModified { get; set; }
     public DateTime CreatedUtc { get; set; }

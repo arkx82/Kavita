@@ -9,7 +9,6 @@ using Hangfire;
 using HtmlAgilityPack;
 using Kavita.API.Database;
 using Kavita.API.Services;
-using Kavita.API.Services.Helpers;
 using Kavita.API.Services.SignalR;
 using Kavita.Common.Helpers;
 using Kavita.Models.DTOs.SignalR;
@@ -17,6 +16,7 @@ using Kavita.Models.Entities;
 using Kavita.Models.Entities.Enums;
 using Kavita.Services;
 using Kavita.Services.Reading;
+using Kavita.Services.Scanner;
 using Microsoft.Extensions.Logging;
 using VersOne.Epub;
 
@@ -27,17 +27,17 @@ public class WordCountAnalyzerServiceGds : IWordCountAnalyzerServiceGds
     private readonly ILogger<WordCountAnalyzerServiceGds> _logger;
     private readonly IUnitOfWork _unitOfWork;
     private readonly IEventHub _eventHub;
-    private readonly ICacheHelper _cacheHelper;
     private readonly IMediaErrorService _mediaErrorService;
+    private readonly IDirectoryService _directoryService;
 
     public WordCountAnalyzerServiceGds(ILogger<WordCountAnalyzerServiceGds> logger, IUnitOfWork unitOfWork,
-        IEventHub eventHub, ICacheHelper cacheHelper, IMediaErrorService mediaErrorService)
+        IEventHub eventHub, IMediaErrorService mediaErrorService, IDirectoryService directoryService)
     {
         _logger = logger;
         _unitOfWork = unitOfWork;
         _eventHub = eventHub;
-        _cacheHelper = cacheHelper;
         _mediaErrorService = mediaErrorService;
+        _directoryService = directoryService;
     }
 
     [DisableConcurrentExecution(timeoutInSeconds: 60 * 60 * 60)]
@@ -156,7 +156,7 @@ public class WordCountAnalyzerServiceGds : IWordCountAnalyzerServiceGds
             foreach (var chapter in volume.Chapters)
             {
                 var firstFile = chapter.Files.FirstOrDefault();
-                if (firstFile == null || !_cacheHelper.HasFileChangedSinceLastScan(firstFile.LastFileAnalysis, forceUpdate, firstFile))
+                if (firstFile == null || !(forceUpdate || chapter.Files.Any(HasFileChangedSinceAnalysis)))
                 {
                     volume.WordCount += chapter.WordCount;
                     series.WordCount += chapter.WordCount;
@@ -206,8 +206,7 @@ public class WordCountAnalyzerServiceGds : IWordCountAnalyzerServiceGds
                         {
                             _logger.LogError(ex, "There was an error reading an epub file for word count, series skipped");
                             await _eventHub.SendMessageAsync(MessageFactory.Error,
-                                MessageFactory.ErrorEvent("There was an issue counting words on an epub",
-                                    $"{series.Name} - {file.FilePath}"), ct: ct);
+                                MessageFactory.WordCountFailedEvent(series.LibraryId, series.Id, series.Name, file.FilePath), ct: ct);
                             return;
                         }
 
@@ -269,7 +268,21 @@ public class WordCountAnalyzerServiceGds : IWordCountAnalyzerServiceGds
     private void UpdateFileAnalysis(MangaFile file)
     {
         file.UpdateLastFileAnalysis();
+        var sourceFile = _directoryService.FileSystem.FileInfo.New(file.FilePath);
+        if (sourceFile.Exists)
+        {
+            file.AnalyzedFileWriteTimeUtc = sourceFile.LastWriteTimeUtc;
+        }
         _unitOfWork.MangaFileRepository.Update(file);
+    }
+
+    /// <remarks>A null stamp (not counted since v0.9.2) counts as changed, so each file is counted once more</remarks>
+    private bool HasFileChangedSinceAnalysis(MangaFile file)
+    {
+        var sourceFile = _directoryService.FileSystem.FileInfo.New(file.FilePath);
+        if (!sourceFile.Exists) return false;
+        return file.AnalyzedFileWriteTimeUtc == null ||
+               !FolderChangeCheck.IsSameWriteTime(file.AnalyzedFileWriteTimeUtc.Value, sourceFile.LastWriteTimeUtc);
     }
 
     private async Task<int> GetWordCountFromHtml(EpubLocalTextContentFileRef bookFile, string filePath)
@@ -286,7 +299,7 @@ public class WordCountAnalyzerServiceGds : IWordCountAnalyzerServiceGds
         {
             _logger.LogError(ex, "Error when counting words in epub {EpubPath}", filePath);
             await _mediaErrorService.ReportMediaIssueAsync(filePath, MediaErrorProducer.BookService,
-                $"Invalid Epub Metadata, {bookFile.FilePath} does not exist", ex.Message);
+                MediaErrorReason.WordCountFailed, $"{bookFile.FilePath}: {ParseIssues.Describe(ex)}");
             return 0;
         }
     }

@@ -16,7 +16,8 @@ import {
 import {DOCUMENT, Location, NgClass, NgStyle} from "@angular/common";
 import {ActivatedRoute, Router, RouterLink} from "@angular/router";
 import {ImageService} from "../_services/image.service";
-import {ThemeService} from "../_services/theme.service";
+import {ColorscapeService} from "../_services/colorscape.service";
+import {ColorScapeKind} from "../_models/theme/colorscape";
 import {BulkSelectionService} from "../cards/bulk-selection.service";
 import {ReaderService} from "../_services/reader.service";
 import {AccountService} from "../_services/account.service";
@@ -50,7 +51,7 @@ import {ReadMoreComponent} from "../shared/read-more/read-more.component";
 import {Person} from "../_models/metadata/person";
 import {IHasCast} from "../_models/common/i-has-cast";
 import {EntityTitleComponent} from "../cards/entity-title/entity-title.component";
-import {VirtualScrollerModule} from "@iharbeck/ngx-virtual-scroller";
+import {VirtualScrollerComponent} from "@kareadita/ngx-virtual-scroller";
 import {UtilityService} from "../shared/_services/utility.service";
 import {EditVolumeModalComponent} from "../_single-module/edit-volume-modal/edit-volume-modal.component";
 import {RelatedTabChangeEvent, RelatedTabComponent} from "../_single-module/related-tab/related-tab.component";
@@ -143,7 +144,7 @@ interface VolumeCast extends IHasCast {
     NgbTooltip,
     NgClass,
     TranslocoDirective,
-    VirtualScrollerModule,
+    VirtualScrollerComponent,
     RelatedTabComponent,
     BadgeExpanderComponent,
     MetadataDetailRowComponent,
@@ -172,7 +173,7 @@ export class VolumeDetailComponent implements OnInit {
   private readonly cdRef = inject(ChangeDetectorRef);
   protected readonly imageService = inject(ImageService);
   private readonly volumeService = inject(VolumeService);
-  private readonly themeService = inject(ThemeService);
+  private readonly colorScapeService = inject(ColorscapeService);
   protected readonly bulkSelectionService = inject(BulkSelectionService);
   private readonly readerService = inject(ReaderService);
   protected readonly accountService = inject(AccountService);
@@ -190,6 +191,10 @@ export class VolumeDetailComponent implements OnInit {
   private readonly entityTitleService = inject(EntityTitleService);
 
   readonly scrollingBlock = viewChild<ElementRef<HTMLDivElement>>('scrollingBlock');
+  /**
+   * The element that actually scrolls the page (the app shell's companion bar), for virtual scrollers to track
+   */
+  protected readonly companionBar = this.document.querySelector<HTMLElement>('.companion-bar') ?? undefined;
 
 
   seriesId = input(0, {transform: numberAttribute });
@@ -376,7 +381,7 @@ export class VolumeDetailComponent implements OnInit {
       if (event.event === EVENTS.CoverUpdate) {
         const coverUpdateEvent = event.payload as CoverUpdateEvent;
         if (coverUpdateEvent.entityType === 'volume' && coverUpdateEvent.id === this.volumeId()) {
-          this.themeService.refreshColorScape('volume', coverUpdateEvent.id).subscribe();
+          this.colorScapeService.loadColorScape(ColorScapeKind.Volume, coverUpdateEvent.id).subscribe();
         }
       } else if (event.event === EVENTS.ChapterRemoved) {
         const removedEvent = event.payload as ChapterRemovedEvent;
@@ -410,7 +415,7 @@ export class VolumeDetailComponent implements OnInit {
 
     }
 
-    this.themeService.setColorScape(this.volume()!.primaryColor, this.volume()!.secondaryColor);
+    this.colorScapeService.loadColorScape(ColorScapeKind.Volume, this.volumeId()).subscribe();
 
     this.route.fragment.pipe(tap(frag => {
       if (frag !== null && this.activeTabId !== (frag as Tabs)) {

@@ -14,6 +14,7 @@ using Kavita.Models.DTOs.Account;
 using Kavita.Models.DTOs.Dashboard;
 using Kavita.Models.DTOs.Filtering.v2;
 using Kavita.Models.DTOs.Filtering.v2.Requests;
+using Kavita.Models.DTOs.Kobo;
 using Kavita.Models.DTOs.Reader;
 using Kavita.Models.DTOs.Scrobbling;
 using Kavita.Models.DTOs.SeriesDetail;
@@ -152,13 +153,14 @@ public class UserRepository(DataContext context, UserManager<AppUser> userManage
 
     public async Task<IEnumerable<AppUserBookmark>> GetAllBookmarksAsync(CancellationToken ct = default)
     {
-        return await context.AppUserBookmark.ToListAsync(ct);
+        return await context.AppUserBookmark.Include(b => b.ImageFile).ToListAsync(ct);
     }
 
     public async Task<AppUserBookmark?> GetBookmarkForPage(int page, int chapterId, int imageOffset, int userId, CancellationToken ct = default)
     {
         return await context.AppUserBookmark
             .Where(b => b.Page == page && b.ChapterId == chapterId && b.AppUserId == userId && b.ImageOffset == imageOffset)
+            .Include(b => b.ImageFile)
             .FirstOrDefaultAsync(ct);
     }
 
@@ -166,21 +168,19 @@ public class UserRepository(DataContext context, UserManager<AppUser> userManage
     {
         return await context.AppUserBookmark
             .Where(b => b.Id == bookmarkId)
+            .Include(b => b.ImageFile)
             .FirstOrDefaultAsync(ct);
     }
 
     /// <summary>
     /// Returns all Bookmarks for a given set of Ids
     /// </summary>
-    /// <param name="seriesId"></param>
-    /// <param name="bookmarkIds"></param>
-    /// <param name="ct"></param>
-    /// <returns></returns>
-    public async Task<IList<AppUserBookmark>> GetAllBookmarksByIds(int seriesId, IList<int> bookmarkIds,
+    public async Task<IList<AppUserBookmark>> GetAllBookmarksByIds(int userId, int seriesId, IList<int> bookmarkIds,
         CancellationToken ct = default)
     {
         return await context.AppUserBookmark
-            .Where(b => bookmarkIds.Contains(b.Id) && b.SeriesId == seriesId)
+            .Where(b => b.AppUserId == userId && bookmarkIds.Contains(b.Id) && b.SeriesId == seriesId)
+            .Include(b => b.ImageFile)
             .OrderBy(b => b.Created)
             .ToListAsync(ct);
     }
@@ -193,6 +193,14 @@ public class UserRepository(DataContext context, UserManager<AppUser> userManage
             .FirstOrDefaultAsync(u => u.Email != null && u.Email.ToLower().Equals(lowerEmail), ct);
     }
 
+
+    public Task<AppUserKoboSyncPreferences> GetKoboSyncPreferences(int userId, CancellationToken ct = default)
+    {
+        return context.AppUserPreferences
+            .Where(p => p.AppUserId == userId)
+            .Select(p => p.KoboSyncPreferences)
+            .FirstAsync(ct);
+    }
 
     public async Task<IEnumerable<AppUserPreferences>> GetAllPreferencesByThemeAsync(int themeId, CancellationToken ct = default)
     {
@@ -266,6 +274,37 @@ public class UserRepository(DataContext context, UserManager<AppUser> userManage
             .AnyAsync(c => c.Id == chapterId, ct);
     }
 
+    public async Task<bool> HasAccessToAllVolumes(int userId, IEnumerable<int> volumeIds, CancellationToken ct = default)
+    {
+        var distinctIds = volumeIds.Distinct().ToList();
+        if (distinctIds.Count == 0) return true;
+
+        var userRating = await context.AppUser.GetUserAgeRestriction(userId, ct: ct);
+        var accessibleCount = await context.Volume
+            .Where(v => distinctIds.Contains(v.Id))
+            .Where(v => v.Series.Library.AppUsers.Any(user => user.Id == userId))
+            .Select(v => v.Series)
+            .RestrictAgainstAgeRestriction(userRating)
+            .CountAsync(ct);
+
+        return accessibleCount == distinctIds.Count;
+    }
+
+    public async Task<bool> HasAccessToAllChapters(int userId, IEnumerable<int> chapterIds, CancellationToken ct = default)
+    {
+        var distinctIds = chapterIds.Distinct().ToList();
+        if (distinctIds.Count == 0) return true;
+
+        var userRating = await context.AppUser.GetUserAgeRestriction(userId, ct: ct);
+        var accessibleCount = await context.Chapter
+            .Where(c => distinctIds.Contains(c.Id))
+            .Where(c => c.Volume.Series.Library.AppUsers.Any(user => user.Id == userId))
+            .RestrictAgainstAgeRestriction(userRating)
+            .CountAsync(ct);
+
+        return accessibleCount == distinctIds.Count;
+    }
+
     public async Task<bool> HasAccessToPerson(int userId, int personId, CancellationToken ct = default)
     {
         var userRating = await context.AppUser.GetUserAgeRestriction(userId, ct: ct);
@@ -279,6 +318,13 @@ public class UserRepository(DataContext context, UserManager<AppUser> userManage
         return context.ReadingList
             .Where(rl => rl.AppUserId == userId || (rl.Promoted && allowPromoted))
             .AnyAsync(rl => rl.Id == readingListId, ct);
+    }
+
+    public Task<bool> HasAccessToCollection(int userId, int collectionId, bool allowPromoted, CancellationToken ct = default)
+    {
+        return context.AppUserCollection
+            .Where(c => c.AppUserId == userId || (c.Promoted && allowPromoted))
+            .AnyAsync(c => c.Id == collectionId, ct);
     }
 
     public async Task<IEnumerable<AppUser>> GetAllUsersAsync(AppUserIncludes includeFlags = AppUserIncludes.None, bool track = true, CancellationToken ct = default)
@@ -646,9 +692,13 @@ public class UserRepository(DataContext context, UserManager<AppUser> userManage
     }
 
 
-    public async Task<IEnumerable<AppUser>> GetAdminUsersAsync(CancellationToken ct = default)
+    public async Task<IEnumerable<AppUser>> GetAdminUsersAsync(AppUserIncludes includes = AppUserIncludes.None, CancellationToken ct = default)
     {
-        return (await userManager.GetUsersInRoleAsync(PolicyConstants.AdminRole)).OrderBy(u => u.CreatedUtc);
+        return await context.AppUser
+            .Includes(includes)
+            .Where(u => u.UserRoles.Any(r => r.Role.Name == PolicyConstants.AdminRole))
+            .OrderBy(u => u.CreatedUtc)
+            .ToListAsync(ct);
     }
 
     public async Task<bool> IsUserAdminAsync(AppUser? user, CancellationToken ct = default)
@@ -728,6 +778,23 @@ public class UserRepository(DataContext context, UserManager<AppUser> userManage
             .ToListAsync(ct);
     }
 
+    public async Task<List<KoboReviewDto>> GetKoboReviewsForChapterAsync(int userId, IEnumerable<int> chapterIds,
+        bool onlyOwn, CancellationToken ct = default)
+    {
+        var userPreferences = await context.AppUserPreferences.ToListAsync(ct);
+
+        return await context.AppUserChapterRating
+            .Include(r => r.AppUser)
+            .Where(r => chapterIds.Contains(r.ChapterId))
+            .WhereIf(onlyOwn, r => r.AppUserId == userId)
+            .RestrictBySocialPreferences(userId, userPreferences)
+            .OrderBy(r => r.AppUserId == userId)
+            .ThenBy(r => r.Rating)
+            .AsSplitQuery()
+            .ProjectTo<KoboReviewDto>(mapper.ConfigurationProvider)
+            .ToListAsync(ct);
+    }
+
     public async Task<AppUserPreferences?> GetPreferencesAsync(string username, CancellationToken ct = default)
     {
         return await context.AppUserPreferences
@@ -776,8 +843,13 @@ public class UserRepository(DataContext context, UserManager<AppUser> userManage
     /// <returns></returns>
     public async Task<IEnumerable<BookmarkDto>> GetAllBookmarkDtos(int userId, SeriesFilterV2Dto seriesFilter, CancellationToken ct = default)
     {
+        var libraryIds = context.Library.GetUserLibraries(userId);
+        var ageRestriction = await context.AppUser.GetUserAgeRestriction(userId, ct: ct);
+
         var query = context.AppUserBookmark
             .Where(x => x.AppUserId == userId)
+            .Where(x => libraryIds.Contains(x.Series.LibraryId))
+            .RestrictAgainstAgeRestriction(ageRestriction)
             .OrderBy(x => x.Created)
             .AsNoTracking();
 
@@ -926,16 +998,16 @@ public class UserRepository(DataContext context, UserManager<AppUser> userManage
     public Task<string?> GetCoverImageAsync(int userId, CancellationToken ct = default)
     {
         return context.AppUser
-            .Where(u => u.Id == userId)
-            .Select(u => u.CoverImage)
+            .Where(u => u.Id == userId && u.CoverImageFileId != null)
+            .Select(u => u.CoverImageFile!.FileName)
             .FirstOrDefaultAsync(ct);
     }
 
     public async Task<string?> GetPersonCoverImageAsync(int personId, CancellationToken ct = default)
     {
         return await context.Person
-            .Where(p => p.Id == personId)
-            .Select(p => p.CoverImage)
+            .Where(p => p.Id == personId && p.CoverImageFileId != null)
+            .Select(p => p.CoverImageFile!.FileName)
             .FirstOrDefaultAsync(ct);
     }
 

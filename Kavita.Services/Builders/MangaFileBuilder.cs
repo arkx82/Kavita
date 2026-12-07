@@ -17,11 +17,12 @@ public class MangaFileBuilder : IEntityBuilder<MangaFile>
     {
         _mangaFile = new MangaFile()
         {
-            FilePath = Parser.NormalizePath(filePath),
+            FilePath = filePath,
             Format = format,
             Pages = pages,
             LastModified = File.GetLastWriteTime(filePath),
             LastModifiedUtc = File.GetLastWriteTimeUtc(filePath),
+            FileLastWriteTimeUtc = File.GetLastWriteTimeUtc(filePath),
             FileName = Parser.RemoveExtensionIfSupported(filePath)
         };
     }

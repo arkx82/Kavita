@@ -3,7 +3,9 @@ using System.IdentityModel.Tokens.Jwt;
 using System.Linq;
 using System.Security.Claims;
 using System.Threading.Tasks;
+using Kavita.Models.Constants;
 using Kavita.Models.Entities.Progress;
+using Kavita.Models.Kobo;
 using Kavita.Server.Store;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
@@ -37,9 +39,16 @@ public class UserContextMiddleware(RequestDelegate next, ILogger<UserContextMidd
                 if (userId.HasValue && username != null)
                 {
                     var authType = TryParseAuthTypeClaim(context.User) ?? AuthenticationType.Unknown;
+                    var authKey = context.User.FindFirst("AuthKey")?.Value;
 
-                    userContext.SetUserContext(userId.Value, username, authType, roles);
+                    userContext.SetUserContext(userId.Value, username, authType, roles, authKey);
                 }
+            }
+
+            var koboRequest = TryGetKoboRequest(context.Request.Headers);
+            if (koboRequest != null)
+            {
+                userContext.SetKoboRequest(koboRequest);
             }
         }
         catch (Exception ex)
@@ -57,6 +66,22 @@ public class UserContextMiddleware(RequestDelegate next, ILogger<UserContextMidd
         return authTypeClaim != null && Enum.TryParse<AuthenticationType>(authTypeClaim, out var authType)
             ? authType
             : null;
+    }
+
+    private static KoboRequestHeaders? TryGetKoboRequest(IHeaderDictionary headers)
+    {
+        var deviceId = headers[KoboHeaders.KoboDeviceId].FirstOrDefault();
+        if (string.IsNullOrEmpty(deviceId)) return null;
+
+        return new KoboRequestHeaders(
+            deviceId,
+            headers[KoboHeaders.KoboDeviceModel].FirstOrDefault(),
+            headers[KoboHeaders.KoboPlatformId].FirstOrDefault(),
+            headers[KoboHeaders.KoboAppVersion].FirstOrDefault(),
+            headers[KoboHeaders.KoboDeviceOs].FirstOrDefault(),
+            headers[KoboHeaders.KoboDeviceOsVersion].FirstOrDefault(),
+            headers[KoboHeaders.KoboAffiliateName].FirstOrDefault(),
+            headers.UserAgent.FirstOrDefault());
     }
 
     private static int? TryGetUserIdFromClaim(ClaimsPrincipal claims, string claimType)

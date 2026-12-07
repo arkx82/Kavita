@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Kavita.Models.DTOs;
 using Kavita.Models.DTOs.ReadingLists;
@@ -82,6 +84,21 @@ public sealed class LocalizedNamingContext
         BookLabel = bookLabel;
     }
 
+    public static async Task<Dictionary<LibraryType, LocalizedNamingContext>> CreateAsync(
+        IEntityNamingService namingService,
+        ILocalizationService localizationService,
+        int userId,
+        IEnumerable<LibraryType> libraryTypes)
+    {
+        var namingContexts = new Dictionary<LibraryType, LocalizedNamingContext>();
+        foreach (var libraryType in libraryTypes.Distinct())
+        {
+            namingContexts[libraryType] = await CreateAsync(namingService, localizationService, userId, libraryType);
+        }
+
+        return namingContexts;
+    }
+
     public static async Task<LocalizedNamingContext> CreateAsync(
         IEntityNamingService namingService,
         ILocalizationService localizationService,
@@ -108,6 +125,14 @@ public sealed class LocalizedNamingContext
     public string FormatChapterTitle(ChapterDto chapter)
     {
         return _namingService.FormatChapterTitle(LibraryType, chapter, ChapterLabel, IssueLabel, BookLabel);
+    }
+
+    /// <summary>
+    /// Formats a bare chapter number or range, e.g. "10.5" -> "Chapter 10.5" or "Issue #10.5"
+    /// </summary>
+    public string FormatChapterNumber(string range)
+    {
+        return _namingService.FormatChapterTitle(LibraryType, false, range, null, ChapterLabel, IssueLabel, BookLabel);
     }
 
     public string? FormatVolumeName(VolumeDto volume)

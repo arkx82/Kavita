@@ -10,7 +10,6 @@ using Hangfire;
 using Kavita.API.Database;
 using Kavita.API.Repositories;
 using Kavita.API.Services;
-using Kavita.API.Services.Helpers;
 using Kavita.API.Services.Plus;
 using Kavita.API.Services.Reading;
 using Kavita.API.Services.ReadingLists;
@@ -48,11 +47,8 @@ internal sealed record ProcessParserInfosArgs
     public required Series Series { get; init; }
     public required IList<ParserInfo> ParsedInfos { get; init; }
     public required Dictionary<string, Person> DatabasePeople { get; init; }
-    /// <summary>
-    /// Folders the scanner skipped because nothing in them changed. Their files are known to still be on disk,
-    /// but nothing about them was read this scan.
-    /// </summary>
-    public IReadOnlyCollection<string> UnchangedFolders { get; init; } = [];
+    public KeptFiles Kept { get; init; } = KeptFiles.None;
+    public IReadOnlyList<string> MissingRoots { get; init; } = [];
     public bool ForceUpdate { get; init; }
     public GdsInfo? GdsInfo { get; init; }
 }
@@ -64,9 +60,19 @@ internal sealed record UpdateChapterComicInfoArgs
     public required ComicInfo? ComicInfo { get; init; }
     public required Dictionary<string, Person> DatabasePeople { get; init; }
     public bool ForceUpdate { get; init; } = false;
+    /// <summary>
+    /// The file the ComicInfo came from is new or was read again this pass
+    /// </summary>
+    public bool FileChanged { get; init; }
 }
 
 internal sealed record TemporaryPerson(string Name, string NormalizedName);
+
+internal readonly record struct ChapterChanges(int Added, int Updated, int Removed);
+
+/// <param name="Changed">The file was read again</param>
+/// <param name="ChangedOnDisk">Same as Changed, minus reads that only happened because of a forced scan or a 0 page retry</param>
+internal readonly record struct UpdateChapterResult(MangaFile File, bool Changed, bool ChangedOnDisk);
 
 /// <summary>
 /// All code needed to Update a Series from a Scan action
@@ -76,7 +82,6 @@ public class ProcessSeries(
     ILogger<ProcessSeries> logger,
     IEventHub eventHub,
     IDirectoryService directoryService,
-    ICacheHelper cacheHelper,
     IReadingItemService readingItemService,
     IFileService fileService,
     IReadingListService readingListService,
@@ -84,17 +89,18 @@ public class ProcessSeries(
     : IProcessSeries
 {
 
-    public async Task<int?> ProcessSeriesAsync(MetadataSettingsDto settings, IList<ParserInfo> parsedInfos, ProcessSeriesArgs args)
+    public async Task<ProcessSeriesResult> ProcessSeriesAsync(MetadataSettingsDto settings, IList<ParserInfo> parsedInfos, ProcessSeriesArgs args)
     {
-        if (!parsedInfos.Any()) return null;
+        if (!parsedInfos.Any()) return ProcessSeriesResult.NotSaved;
 
         var library = args.Library;
 
         var seriesAdded = false;
         var scanWatch = Stopwatch.StartNew();
+        var stepWatch = Stopwatch.StartNew();
         var seriesName = parsedInfos[0].Series;
         await eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
-            MessageFactory.LibraryScanProgressEvent(library.Name, ProgressEventType.Updated, seriesName, args.LeftToProcess, args.TotalToProcess));
+            MessageFactory.LibraryScanProgressEvent(library.Id, library.Name, ProgressEventType.Updated, seriesName, args.LeftToProcess, args.TotalToProcess, args.SeriesScan));
         logger.LogInformation("[ScannerService] Beginning series update on {SeriesName}, Forced: {ForceUpdate}", seriesName, args.ForceUpdate);
 
         // Check if there is a Series
@@ -111,7 +117,7 @@ public class ProcessSeries(
         catch (Exception ex)
         {
             await ReportDuplicateSeriesLookup(library, firstInfo, ex);
-            return null;
+            return ProcessSeriesResult.UpdateFailed;
         }
 
         if (series == null)
@@ -124,43 +130,58 @@ public class ProcessSeries(
         }
 
         if (series.LibraryId == 0) series.LibraryId = library.Id;
-        var gdsInfo = library.Type == LibraryType.GDS ? GdsUtil.GetGdsInfoByFile(firstInfo.FullFilePath) : null;
+        var lookupMs = stepWatch.ElapsedMilliseconds;
+
+        // GDS: kavita.yaml beside the files is authoritative. Placeholders for kept files carry no path, so use a parsed file
+        var gdsInfo = library.Type == LibraryType.GDS ? GetGdsInfoForSeries(series, parsedInfos) : null;
         if (gdsInfo?.Action != null && gdsInfo.Action.TryGetValue("all_file_is_special", out var allFilesSpecial)
             && allFilesSpecial == "true")
         {
-            foreach (var info in parsedInfos)
+            foreach (var info in parsedInfos.Where(info => !info.IsPlaceholder))
             {
                 info.IsSpecial = true;
                 info.Volumes = Parser.LooseLeafVolume;
             }
         }
 
+        ChapterChanges chapterChanges;
         try
         {
             logger.LogInformation("[ScannerService] Processing series {SeriesName} with {Count} files", series.OriginalName, parsedInfos.Count);
 
             // parsedInfos[0] is not the first volume or chapter. We need to find it using a ComicInfo check (as it uses firstParsedInfo for series sort)
             var firstParsedInfo = parsedInfos.FirstOrDefault(p => p.ComicInfo != null, firstInfo);
+            stepWatch.Restart();
             var databasePeople = await LoadAndCreateMissingChapterPeople(series, parsedInfos);
+            var peopleMs = stepWatch.ElapsedMilliseconds;
 
-            var fileInfos = parsedInfos.Where(info => string.IsNullOrEmpty(info.UnchangedFolderPath)).ToList();
-            var unchangedFolders = parsedInfos
-                .Select(info => info.UnchangedFolderPath)
-                .Where(path => !string.IsNullOrEmpty(path))
-                .Distinct()
-                .ToList();
+            stepWatch.Restart();
+            var fileInfos = parsedInfos.Where(info => !info.IsPlaceholder).ToList();
+            var kept = KeptFiles.From(parsedInfos);
 
-            await ProcessParserInfos(new ProcessParserInfosArgs
+            chapterChanges = await ProcessParserInfos(new ProcessParserInfosArgs
             {
                 Settings = settings,
                 Series = series,
                 ParsedInfos = fileInfos,
                 DatabasePeople = databasePeople,
-                UnchangedFolders = unchangedFolders,
+                Kept = kept,
+                MissingRoots = args.MissingRoots,
                 ForceUpdate = args.ForceUpdate,
                 GdsInfo = gdsInfo,
             });
+            var chaptersMs = stepWatch.ElapsedMilliseconds;
 
+            var missingRootFiles = series.Volumes
+                .SelectMany(v => v.Chapters)
+                .SelectMany(c => c.Files)
+                .Where(f => args.MissingRoots.Any(f.FilePath.IsInsideFolder))
+                .Select(f => f.FilePath)
+                .ToList();
+            // Kept files and files under a missing root were not read, so they may carry the LocalizedSeries or SeriesSort
+            var hasReadAllFiles = kept.IsEmpty && missingRootFiles.Count == 0;
+
+            stepWatch.Restart();
             series.Pages = series.Volumes.Sum(v => v.Pages);
 
             series.NormalizedName = series.Name.ToNormalized();
@@ -174,7 +195,7 @@ public class ProcessSeries(
 
             // parsedInfos[0] is not the first volume or chapter. We need to find it
             var localizedSeries = parsedInfos.Select(p => p.LocalizedSeries).FirstOrDefault(p => !string.IsNullOrEmpty(p));
-            if (!series.LocalizedNameLocked)
+            if (!series.LocalizedNameLocked && (localizedSeries != null || hasReadAllFiles))
             {
                 series.LocalizedName = localizedSeries ?? string.Empty;
                 series.NormalizedLocalizedName = series.LocalizedName.ToNormalized();
@@ -198,26 +219,32 @@ public class ProcessSeries(
                 series.SortName = sortName;
             }
 
-            if (!series.SortNameLocked)
+            if (!series.SortNameLocked && !string.IsNullOrEmpty(firstParsedInfo.SeriesSort))
+            {
+                series.SortName = TitleSortHelper.ApplyKoreanInitialSort(firstParsedInfo.SeriesSort);
+            }
+            else if (!series.SortNameLocked && hasReadAllFiles)
             {
                 series.SortName = sortName;
-                if (!string.IsNullOrEmpty(firstParsedInfo.SeriesSort))
-                {
-                    series.SortName = TitleSortHelper.ApplyKoreanInitialSort(firstParsedInfo.SeriesSort);
-                }
             }
+            var metadataMs = stepWatch.ElapsedMilliseconds;
 
+            stepWatch.Restart();
             await UpdateSeriesFolderPath(
-                [.. fileInfos.Select(info => info.FullFilePath), .. GetFilesInUnchangedFolders(series, unchangedFolders).Select(f => f.FilePath)],
+                [.. fileInfos.Select(info => info.FullFilePath), .. GetKeptFiles(series, kept).Select(f => f.FilePath), .. missingRootFiles],
                 library, series);
+            var folderPathMs = stepWatch.ElapsedMilliseconds;
 
-            series.UpdateLastFolderScanned();
+            series.UpdateLastFolderScanned(args.ScanStarted);
 
             if (unitOfWork.HasChanges())
             {
+                long commitMs;
                 try
                 {
+                    stepWatch.Restart();
                     await unitOfWork.CommitAsync();
+                    commitMs = stepWatch.ElapsedMilliseconds;
                 }
                 catch (DbUpdateConcurrencyException ex)
                 {
@@ -226,9 +253,8 @@ public class ProcessSeries(
                     #pragma warning restore S6667
                     logger.LogDbUpdateConcurrencyException(ex);
                     await eventHub.SendMessageAsync(MessageFactory.Error,
-                        MessageFactory.ErrorEvent($"There was an issue writing to the DB for Series {series.OriginalName}",
-                            ex.Message));
-                    return null;
+                        MessageFactory.DbWriteFailedEvent(library.Id, series.Id > 0 ? series.Id : null, series.OriginalName, ex.Message));
+                    return ProcessSeriesResult.UpdateFailed;
                 }
                 catch (Exception ex)
                 {
@@ -238,12 +264,11 @@ public class ProcessSeries(
                         series.Name);
 
                     await eventHub.SendMessageAsync(MessageFactory.Error,
-                        MessageFactory.ErrorEvent($"There was an issue writing to the DB for Series {series.OriginalName}",
-                            ex.Message));
-                    return null;
+                        MessageFactory.DbWriteFailedEvent(library.Id, series.Id > 0 ? series.Id : null, series.OriginalName, ex.Message));
+                    return ProcessSeriesResult.UpdateFailed;
                 }
 
-
+                stepWatch.Restart();
                 // Process reading list after commit as we need to commit per list
                 if (library.ManageReadingLists)
                 {
@@ -253,10 +278,6 @@ public class ProcessSeries(
 
                 if (seriesAdded)
                 {
-                    // See if any recommendations can link up to the series and pre-fetch external metadata for the series
-                    // BackgroundJob.Enqueue(() =>
-                    //     _externalMetadataService.FetchSeriesMetadata(series.Id, series.Library.Type));
-
                     await eventHub.SendMessageAsync(MessageFactory.SeriesAdded,
                         MessageFactory.SeriesAddedEvent(series.Id, series.Name, series.LibraryId), false);
                 }
@@ -264,37 +285,40 @@ public class ProcessSeries(
                 {
                     await unitOfWork.ExternalSeriesMetadataRepository.LinkRecommendationsToSeries(series);
                 }
+                var afterCommitMs = stepWatch.ElapsedMilliseconds;
 
+                logger.LogDebug("[ScannerService] {SeriesName}: lookup {LookupMs} ms, people {PeopleMs} ms, chapters {ChaptersMs} ms ({FileCount} files), " +
+                                "metadata {MetadataMs} ms, folder path {FolderPathMs} ms, commit {CommitMs} ms, after commit {AfterCommitMs} ms",
+                    seriesName, lookupMs, peopleMs, chaptersMs, fileInfos.Count, metadataMs, folderPathMs, commitMs, afterCommitMs);
                 logger.LogInformation("[ScannerService] Finished series update on {SeriesName} in {Milliseconds} ms", seriesName, scanWatch.ElapsedMilliseconds);
             }
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "[ScannerService] There was an exception updating series for {SeriesName}", series.Name);
-            return null;
+            await eventHub.SendMessageAsync(MessageFactory.Error,
+                MessageFactory.SeriesUpdateFailedEvent(library.Id, series.Id > 0 ? series.Id : null, series.Name,
+                    ex is KavitaException ? ex.Message : null));
+            return ProcessSeriesResult.UpdateFailed;
         }
 
         if (seriesAdded && library.AllowMetadataMatching)
         {
             // I think we can spawn this in a background job? Do we need to enqueue on a specific queue?
             // All changes to series after this should be page count etc
-            /*BackgroundJob.Enqueue<IExternalMetadataService>(s
-                => s.TryMatchAndLoadMetadataForSeries(series.Id, series.Library.Type, MetadataFetchTrigger.SeriesAdded));*/
-
             await externalMetadataService.TryMatchAndLoadMetadataForSeries(series.Id, series.Library.Type,
                 MetadataFetchTrigger.SeriesAdded);
         }
 
         await eventHub.SendMessageAsync(MessageFactory.ScanSeries,
-            MessageFactory.ScanSeriesEvent(series.LibraryId, series.Id, series.Name));
+            MessageFactory.ScanSeriesEvent(series.LibraryId, series.Id, series.Name), false);
 
-        return series.Id;
+        return new ProcessSeriesResult(series.Id, seriesAdded,
+            chapterChanges.Added, chapterChanges.Updated, chapterChanges.Removed);
     }
 
     private async Task ReportDuplicateSeriesLookup(Library library, ParserInfo firstInfo, Exception ex)
     {
-        // BUG: This is wrong most of the time, need to figure a better way to narrow in on the issue for the user
-
         // Re-run the same lookup args that GetFullSeriesByAnyName used so the report reflects the real collision set.
         var seriesCollisions = await unitOfWork.SeriesRepository.GetAllSeriesByAnyNameAsync(
             firstInfo.Series, firstInfo.LocalizedSeries, library.Id, firstInfo.Format);
@@ -342,8 +366,7 @@ public class ProcessSeries(
             firstInfo.Series.Sanitize(), normalizedSeries.Sanitize(), library.Name.Sanitize(), seriesCollisions.Count);
 
         await eventHub.SendMessageAsync(MessageFactory.Error,
-            MessageFactory.ErrorEvent($"Series collision on \"{firstInfo.Series}\" in library {library.Name}",
-                explanation + remedy + htmlTable));
+            MessageFactory.SeriesCollisionEvent(library.Id, library.Name, firstInfo.Series, explanation + remedy + htmlTable));
     }
 
     /// <summary>
@@ -384,29 +407,36 @@ public class ProcessSeries(
             logger.LogCritical(
                 "Scan Series has files spread outside a main series folder. This has negative performance effects. Please ensure all series are under a single folder from library");
             await eventHub.SendMessageAsync(MessageFactory.Info,
-                MessageFactory.InfoEvent($"{series.Name} has files spread outside a single series folder",
-                    "This has negative performance effects. Please ensure all series are under a single folder from library"));
+                MessageFactory.FilesOutsideFolderEvent(library.Id, series.Id > 0 ? series.Id : null, series.Name));
         }
         else
         {
             // Don't save FolderPath if it's a library Folder
-            if (!library.Folders.Select(f => f.Path).Contains(seriesDirs.Keys.First()))
+            if (libraryFolders.Any(seriesDirs.Keys.First().IsInsideFolder))
             {
-                // BUG: FolderPath can be a level higher than it needs to be. I'm not sure why it's like this, but I thought it should be one level lower.
-                // I think it's like this because higher level is checked or not checked. But i think we can do both
-                series.FolderPath = Parser.NormalizePath(seriesDirs.Keys.First());
+                series.FolderPath = seriesDirs.Keys.First();
                 logger.LogDebug("Updating {Series} FolderPath to {FolderPath}", series.Name, series.FolderPath);
             }
         }
 
         var lowestFolder = directoryService.FindLowestDirectoriesFromFiles(libraryFolders, seriesFiles);
-        if (!string.IsNullOrEmpty(lowestFolder))
+        if (lowestFolder != series.LowestFolderPath)
         {
+            if (lowestFolder == null)
+            {
+                logger.LogDebug("Clearing {Series} LowestFolderPath {FolderPath}, its files share no folder below the library root",
+                    series.Name, series.LowestFolderPath);
+            }
+            else
+            {
+                logger.LogDebug("Updating {Series} LowestFolderPath to {FolderPath}", series.Name, lowestFolder);
+            }
+
             series.LowestFolderPath = lowestFolder;
-            logger.LogDebug("Updating {Series} LowestFolderPath to {FolderPath}", series.Name, series.LowestFolderPath);
         }
 
-        if (library.Type == LibraryType.GDS)
+        // GDS: the series folder is where kavita.yaml lives
+        if (library.Type == LibraryType.GDS && !string.IsNullOrEmpty(series.LowestFolderPath))
         {
             series.FolderPath = series.LowestFolderPath;
         }
@@ -464,7 +494,6 @@ public class ProcessSeries(
 
         if (!string.IsNullOrEmpty(firstChapter?.WebLinks) && library.InheritWebLinksFromFirstChapter)
         {
-            // TODO: Come back and clean this up, we call this code in DefaultParser AND ProcessSeries
             series.Metadata.WebLinks = firstChapter.WebLinks;
             var aniListId = ExternalIdParser.GetAniListId(series.Metadata.WebLinks);
             if (aniListId.HasValue)
@@ -474,9 +503,11 @@ public class ProcessSeries(
             if (malId.HasValue)
                 series.MalId = malId.Value;
 
-            var (comicVineId, _) = ExternalIdParser.GetComicVineId(series.Metadata.WebLinks);
-            if (comicVineId != null)
+            var (comicVineId, isSeriesLink) = ExternalIdParser.GetComicVineId(series.Metadata.WebLinks);
+            if (comicVineId != null && isSeriesLink)
+            {
                 series.ComicVineId = comicVineId;
+            }
 
             var mangaBakaId = ExternalIdParser.GetMangaBakaId(series.Metadata.WebLinks);
             if (mangaBakaId > 0)
@@ -914,23 +945,47 @@ public class ProcessSeries(
         }
     }
 
-    private async Task ProcessParserInfos(ProcessParserInfosArgs args)
+    /// <summary>
+    /// Matches each parsed file to a volume and chapter of the series, creating them when none fits, then removes
+    /// the volumes, chapters and files that no parsed file matched
+    /// </summary>
+    /// <remarks>
+    /// Only files read this scan are in <see cref="ProcessParserInfosArgs.ParsedInfos"/>. Kept files were not looked at,
+    /// so they and their chapters are kept as they are (unverifiedFileIds).
+    /// </remarks>
+    private async Task<ChapterChanges> ProcessParserInfos(ProcessParserInfosArgs args)
     {
         var foundVolumes = new HashSet<Volume>();
         var foundChapters = new HashSet<Chapter>();
         var foundMangaFiles = new HashSet<MangaFile>();
+        var addedChapters = new HashSet<Chapter>();
+        var changedChapters = new HashSet<Chapter>();
 
-        var unverifiedFileIds = GetFilesInUnchangedFolders(args.Series, args.UnchangedFolders)
+        var unverifiedFileIds = GetKeptFiles(args.Series, args.Kept)
             .Select(f => f.Id)
             .ToHashSet();
         var gdsInfoByVolume = new Dictionary<string, GdsInfo?>();
+        var missingRootFileIds = args.Series.Volumes
+            .SelectMany(v => v.Chapters)
+            .SelectMany(c => c.Files)
+            .Where(f => args.MissingRoots.Any(f.FilePath.IsInsideFolder))
+            .Select(f => f.Id)
+            .ToHashSet();
+        HashSet<int> notReadFileIds = [.. unverifiedFileIds, .. missingRootFileIds];
+        var keptVolumeNames = args.Series.Volumes
+            .Where(v => v.Chapters.Any(c => c.Files.Any(f => notReadFileIds.Contains(f.Id))))
+            .Select(v => v.LookupName);
+        var ranges = new RangeIndex(args.ParsedInfos, keptVolumeNames);
 
         foreach (var parsedInfo in args.ParsedInfos)
         {
-            var volume = FindOrCreateVolume(args, parsedInfo);
-            var chapter = FindOrCreateChapter(args, parsedInfo);
+            var volume = FindOrCreateVolume(args, ranges, parsedInfo);
+            var chapter = FindOrCreateChapter(args, ranges, notReadFileIds, parsedInfo);
 
-
+            if (chapter.Id == 0)
+            {
+                addedChapters.Add(chapter);
+            }
 
             if (chapter.VolumeId == 0 || chapter.VolumeId != volume.Id)
             {
@@ -954,14 +1009,18 @@ public class ProcessSeries(
                 gdsInfoByVolume[volume.LookupName] = volumeGdsInfo;
             }
 
-            var mangaFile = AddOrUpdateFileForChapter(chapter, parsedInfo, args.ForceUpdate, volumeGdsInfo);
+            var fileResult = AddOrUpdateFileForChapter(chapter, parsedInfo, args.ForceUpdate, volumeGdsInfo);
 
-            await UpdateChapter(args, chapter, parsedInfo);
+            await UpdateChapter(args, chapter, parsedInfo, fileResult.Changed);
+            if (fileResult.ChangedOnDisk)
+            {
+                changedChapters.Add(chapter);
+            }
 
             // UpdateChapters may commit, we track the entities and collect the ids later
             foundVolumes.Add(volume);
             foundChapters.Add(chapter);
-            foundMangaFiles.Add(mangaFile);
+            foundMangaFiles.Add(fileResult.File);
         }
 
         var mangaFileIds = foundMangaFiles.Select(m => m.Id).ToHashSet();
@@ -969,22 +1028,40 @@ public class ProcessSeries(
         var chapterIds = foundChapters.Select(c => c.Id).ToHashSet();
 
         // Remove volumes and chapter that did not match any files on disk
-        RemoveUnmappedEntities(args.Series, volumeIds, chapterIds, unverifiedFileIds);
+        var removedChapters = RemoveUnmappedEntities(args.Series, volumeIds, chapterIds, notReadFileIds);
 
         // Update page count once all pages have been processed
         foreach (var volume in args.Series.Volumes)
         {
             foreach (var chapter in volume.Chapters)
             {
-                chapter.Files = [.. chapter.Files.Where(f => mangaFileIds.Contains(f.Id) || unverifiedFileIds.Contains(f.Id))];
+                var droppedFiles = chapter.Files
+                    .Where(f => !IsKept(chapter, f))
+                    .ToList();
+                if (droppedFiles.Count > 0)
+                {
+                    logger.LogDebug("Removing {Count} files from chapter {ChapterId} [{Range}] for {SeriesName} ({SeriesId}): {FilePaths}",
+                        droppedFiles.Count, chapter.Id, chapter.Range, args.Series.Name, args.Series.Id,
+                        string.Join(", ", droppedFiles.Select(f => f.FilePath)));
+                }
+
+                chapter.Files = [.. chapter.Files.Where(f => IsKept(chapter, f))];
                 chapter.Pages = chapter.Files.Sum(f => f.Pages);
             }
 
             volume.Pages = volume.Chapters.Sum(chapter => chapter.Pages);
         }
+
+        return new ChapterChanges(addedChapters.Count, changedChapters.Except(addedChapters).Count(), removedChapters);
+
+        // A chapter found again (exact match) while its file sits under a missing root was moved, so the old row goes
+        bool IsKept(Chapter chapter, MangaFile file) =>
+            mangaFileIds.Contains(file.Id)
+            || unverifiedFileIds.Contains(file.Id)
+            || (missingRootFileIds.Contains(file.Id) && !chapterIds.Contains(chapter.Id));
     }
 
-    private void RemoveUnmappedEntities(Series series, HashSet<int> foundVolumes, HashSet<int> foundChapters,
+    private int RemoveUnmappedEntities(Series series, HashSet<int> foundVolumes, HashSet<int> foundChapters,
         HashSet<int> unverifiedFileIds)
     {
         var unmappedVolumes = series.Volumes
@@ -1008,13 +1085,14 @@ public class ProcessSeries(
         if (unmappedVolumes.Count == 0 && unmappedChapters.Count == 0)
         {
             logger.LogTrace("No volumes, chapters, or files to delete for {SeriesId}", series.Id);
-            return;
+            return 0;
         }
 
         if (unmappedVolumes.Count > 0)
         {
-            logger.LogTrace("Deleting {Count} volumes for {SeriesId}. IDS: {VolumeIds}",
-                unmappedVolumes.Count, series.Id, string.Join(", ", unmappedVolumes.Select(v => v.Id)));
+            logger.LogDebug("Deleting {Count} volumes for {SeriesName} ({SeriesId}): {Volumes}",
+                unmappedVolumes.Count, series.Name, series.Id,
+                string.Join("; ", unmappedVolumes.Select(v => $"{v.Id} [{v.Name}]")));
             unitOfWork.VolumeRepository.Remove(unmappedVolumes);
 
             series.Volumes = [.. series.Volumes.Where(v => !unmappedVolumes.Contains(v))];
@@ -1022,8 +1100,10 @@ public class ProcessSeries(
 
         if (unmappedChapters.Count > 0)
         {
-            logger.LogTrace("Deleting {Count} chapters for {SeriesId}. IDS: {ChapterIds}",
-                unmappedChapters.Count, series.Id, string.Join(", ", unmappedChapters.Select(c => c.Id)));
+            logger.LogDebug("Deleting {Count} chapters for {SeriesName} ({SeriesId}): {Chapters}",
+                unmappedChapters.Count, series.Name, series.Id,
+                string.Join("; ", unmappedChapters.Select(c =>
+                    $"{c.Id} [{c.Range}] {string.Join(", ", c.Files.Select(f => f.FilePath))}")));
             unitOfWork.ChapterRepository.Remove(unmappedChapters);
 
             foreach (var volume in series.Volumes)
@@ -1032,38 +1112,22 @@ public class ProcessSeries(
             }
         }
 
-        return;
+        return unmappedChapters.Count;
 
         bool HasUnverifiedFile(IEnumerable<MangaFile> files) => files.Any(f => unverifiedFileIds.Contains(f.Id));
     }
 
-    /// <summary>
-    /// Files belonging to folders the scanner skipped this scan. Nothing read them, so their entities must be kept.
-    /// </summary>
-    private static IEnumerable<MangaFile> GetFilesInUnchangedFolders(Series series,
-        IReadOnlyCollection<string> unchangedFolders)
+    private static IEnumerable<MangaFile> GetKeptFiles(Series series, KeptFiles kept)
     {
         return series.Volumes
             .SelectMany(v => v.Chapters)
             .SelectMany(c => c.Files)
-            .Where(f => IsInUnchangedFolder(f, unchangedFolders));
+            .Where(f => kept.Contains(f.FilePath));
     }
 
-    /// <summary>
-    /// Whether the file lives under a folder the scanner skipped. Such a file was never looked at this scan, so it
-    /// must not be treated as missing from disk.
-    /// </summary>
-    private static bool IsInUnchangedFolder(MangaFile file, IReadOnlyCollection<string> unchangedFolders)
+    private Volume FindOrCreateVolume(ProcessParserInfosArgs args, RangeIndex ranges, ParserInfo info)
     {
-        return unchangedFolders.Any(folder => file.FilePath.StartsWith(folder + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
-    }
-
-    private Volume FindOrCreateVolume(ProcessParserInfosArgs args, ParserInfo info)
-    {
-        var volumeGroup = args.ParsedInfos.Select(p => p.Volumes)
-            .GroupBy(v => (Min: Parser.MinNumberFromRange(v), Max: Parser.MaxNumberFromRange(v)))
-            .Single(g => g.Contains(info.Volumes));
-        var volumeNumber = volumeGroup.OrderBy(v => v.Length).First();
+        var volumeNumber = ranges.VolumeLookupName(info.Volumes);
 
         Volume? volume;
         try
@@ -1092,12 +1156,10 @@ public class ProcessSeries(
         return volume;
     }
 
-    private Chapter FindOrCreateChapter(ProcessParserInfosArgs args, ParserInfo info)
+    private Chapter FindOrCreateChapter(ProcessParserInfosArgs args, RangeIndex ranges, HashSet<int> unverifiedFileIds,
+        ParserInfo info)
     {
-        var volumeGroup = args.ParsedInfos.Select(p => p.Volumes)
-            .GroupBy(v => (Min: Parser.MinNumberFromRange(v), Max: Parser.MaxNumberFromRange(v)))
-            .Single(g => g.Contains(info.Volumes));
-        var lookupVolume = volumeGroup.OrderBy(v => v.Length).First();
+        var lookupVolume = ranges.VolumeLookupName(info.Volumes);
 
         var volume = args.Series.Volumes.OneOrDefault(v => v.LookupName == lookupVolume);
         var exactChapterMatch = volume?.Chapters.GetChapterByRange(info);
@@ -1109,14 +1171,10 @@ public class ProcessSeries(
             return exactChapterMatch;
         }
 
-        var minVolumeRange = Parser.MinNumberFromRange(info.Volumes);
-        var maxVolumeRange = Parser.MaxNumberFromRange(info.Volumes);
-
-        var filesMatchingOnVolume = args.ParsedInfos.Select(p => p.Volumes)
-            .Count(v => Parser.MinNumberFromRange(v).Is(minVolumeRange) && Parser.MaxNumberFromRange(v).Is(maxVolumeRange));
+        var filesMatchingOnVolume = ranges.FilesMatchingVolume(info.Volumes);
 
         // Don't use volume if any files are unchanged
-        var volumeFullyRead = volume?.Chapters.All(c => c.Files.All(f => !IsInUnchangedFolder(f, args.UnchangedFolders))) ?? true;
+        var volumeFullyRead = volume?.Chapters.All(c => c.Files.All(f => !unverifiedFileIds.Contains(f.Id))) ?? true;
 
         if (volume?.Chapters.Count == 1 && filesMatchingOnVolume == 1 && volumeFullyRead)
         {
@@ -1128,16 +1186,12 @@ public class ProcessSeries(
             return match;
         }
 
-        var minRange = Parser.MinNumberFromRange(info.Chapters);
-        var maxRange = Parser.MaxNumberFromRange(info.Chapters);
-
         var matchingChapter = args.Series.Volumes
             .SelectMany(v => v.Chapters)
-            .Where(c => c.Files.All(f => !IsInUnchangedFolder(f, args.UnchangedFolders)))
+            .Where(c => c.Files.All(f => !unverifiedFileIds.Contains(f.Id)))
             .GetChaptersByRange(info)
             .OneOrDefault();
-        var filesMatchingOnChapter = args.ParsedInfos.Select(p => p.Chapters)
-            .Count(c => Parser.MinNumberFromRange(c).Is(minRange) &&  Parser.MaxNumberFromRange(c).Is(maxRange));
+        var filesMatchingOnChapter = ranges.FilesMatchingChapter(info.Chapters);
 
         if (matchingChapter != null && filesMatchingOnChapter == 1)
         {
@@ -1155,7 +1209,90 @@ public class ProcessSeries(
         return chapter;
     }
 
-    private async Task UpdateChapter(ProcessParserInfosArgs args, Chapter chapter, ParserInfo info)
+    /// <summary>
+    /// The volume and chapter numbers of one series' parsed files, each distinct text parsed once
+    /// </summary>
+    private sealed class RangeIndex
+    {
+        private readonly record struct NumberRange(float Min, float Max);
+        private readonly record struct RangeCount(NumberRange Range, int Count);
+
+        private readonly Dictionary<string, NumberRange> _parsed = [];
+        private readonly Dictionary<string, string> _volumeLookupNames = [];
+        private readonly List<RangeCount> _volumeCounts;
+        private readonly List<RangeCount> _chapterCounts;
+
+        /// <param name="keptVolumeNames">Lookup names of volumes holding kept files</param>
+        public RangeIndex(IList<ParserInfo> infos, IEnumerable<string> keptVolumeNames)
+        {
+            // Volumes are found by LookupName text, so files saying "1", "01" and "1.0" must agree on one text
+            // or each would get its own volume 1. The shortest is the one kept
+            var shortestSpellings = new Dictionary<NumberRange, string>();
+            var volumeCounts = new Dictionary<NumberRange, int>();
+            var chapterCounts = new Dictionary<NumberRange, int>();
+
+            foreach (var info in infos)
+            {
+                var volume = Parse(info.Volumes);
+                if (!shortestSpellings.TryGetValue(volume, out var shortest) || info.Volumes.Length < shortest.Length)
+                {
+                    shortestSpellings[volume] = info.Volumes;
+                }
+
+                volumeCounts[volume] = volumeCounts.GetValueOrDefault(volume) + 1;
+
+                var chapter = Parse(info.Chapters);
+                chapterCounts[chapter] = chapterCounts.GetValueOrDefault(chapter) + 1;
+            }
+
+            // A kept file's chapter is not moved, so a parsed file joins its volume under the name it already has
+            foreach (var name in keptVolumeNames)
+            {
+                var volume = Parse(name);
+                if (shortestSpellings.ContainsKey(volume))
+                {
+                    shortestSpellings[volume] = name;
+                }
+            }
+
+            foreach (var volumes in infos.Select(info => info.Volumes))
+            {
+                _volumeLookupNames[volumes] = shortestSpellings[_parsed[volumes]];
+            }
+
+            _volumeCounts = [.. volumeCounts.Select(kv => new RangeCount(kv.Key, kv.Value))];
+            _chapterCounts = [.. chapterCounts.Select(kv => new RangeCount(kv.Key, kv.Value))];
+        }
+
+        /// <summary>
+        /// The shortest spelling among the files whose volume is the same number, so "1" and "1.0" both give "1".
+        /// A volume holding kept files keeps its own spelling
+        /// </summary>
+        public string VolumeLookupName(string volumes) => _volumeLookupNames[volumes];
+
+        public int FilesMatchingVolume(string volumes) => CountMatching(_volumeCounts, _parsed[volumes]);
+
+        public int FilesMatchingChapter(string chapters) => CountMatching(_chapterCounts, _parsed[chapters]);
+
+        // Compares with Is (0.001 tolerance) while the lookup name groups on exact numbers, as before
+        private static int CountMatching(List<RangeCount> counts, NumberRange target)
+        {
+            return counts
+                .Where(count => count.Range.Min.Is(target.Min) && count.Range.Max.Is(target.Max))
+                .Sum(count => count.Count);
+        }
+
+        private NumberRange Parse(string range)
+        {
+            if (_parsed.TryGetValue(range, out var parsed)) return parsed;
+
+            parsed = new NumberRange(Parser.MinNumberFromRange(range), Parser.MaxNumberFromRange(range));
+            _parsed[range] = parsed;
+            return parsed;
+        }
+    }
+
+    private async Task UpdateChapter(ProcessParserInfosArgs args, Chapter chapter, ParserInfo info, bool fileChanged)
     {
         chapter.UpdateFrom(info);
 
@@ -1194,6 +1331,7 @@ public class ProcessSeries(
                 ComicInfo = info.ComicInfo,
                 DatabasePeople = args.DatabasePeople,
                 ForceUpdate = args.ForceUpdate,
+                FileChanged = fileChanged,
             });
         }
         catch (Exception ex)
@@ -1228,45 +1366,53 @@ public class ProcessSeries(
         }
     }
 
-    private MangaFile AddOrUpdateFileForChapter(Chapter chapter, ParserInfo info, bool forceUpdate = false, GdsInfo? gdsInfo = null)
+    private UpdateChapterResult AddOrUpdateFileForChapter(Chapter chapter, ParserInfo info, bool forceUpdate = false, GdsInfo? gdsInfo = null)
     {
         chapter.Files ??= [];
         var existingFile = chapter.Files.SingleOrDefault(f => f.FilePath == info.FullFilePath);
-        var fileInfo = directoryService.FileSystem.FileInfo.New(info.FullFilePath);
+        var stamp = info.Stamp ?? throw new InvalidOperationException($"{info.FullFilePath} has no stamp from the folder listing");
+        var extension = Path.GetExtension(info.FullFilePath).ToLowerInvariant();
         var gdsPageCount = GetGdsPageCount(gdsInfo, info.FullFilePath);
         if (existingFile != null)
         {
-            // TODO: I wonder if we can simplify this force check.
             existingFile.Format = info.Format;
 
-            if (!forceUpdate &&
-                !fileService.HasFileBeenModifiedSince(existingFile.FilePath, existingFile.LastModified) &&
-                existingFile.Pages != 0 &&
-                gdsPageCount == null)
+            var changedOnDisk = HasFileChanged(existingFile, stamp);
+            if (!forceUpdate && existingFile.Pages != 0 && !changedOnDisk && gdsPageCount == null)
             {
-                return existingFile;
+                return new UpdateChapterResult(existingFile, false, false);
             }
 
             existingFile.Pages = gdsPageCount ?? readingItemService.GetNumberOfPages(info.FullFilePath, info.Format);
-            existingFile.Extension = fileInfo.Extension.ToLowerInvariant();
+            existingFile.Extension = extension;
             existingFile.FileName = Parser.RemoveExtensionIfSupported(existingFile.FilePath);
-            existingFile.FilePath = Parser.NormalizePath(existingFile.FilePath);
-            existingFile.Bytes = fileInfo.Length;
+            existingFile.Bytes = stamp.Bytes;
+            existingFile.FileLastWriteTimeUtc = stamp.LastWriteTimeUtc;
             existingFile.KoreaderHash = KoreaderHelper.HashContents(existingFile.FilePath);
 
-            // We skip updating DB here with last modified time so that metadata refresh can do it
-            return existingFile;
+            return new UpdateChapterResult(existingFile, true, changedOnDisk);
         }
 
         var file = new MangaFileBuilder(info.FullFilePath, info.Format,
                 gdsPageCount ?? readingItemService.GetNumberOfPages(info.FullFilePath, info.Format))
-            .WithExtension(fileInfo.Extension)
-            .WithBytes(fileInfo.Length)
+            .WithExtension(extension)
+            .WithBytes(stamp.Bytes)
             .WithHash()
             .Build();
         chapter.Files.Add(file);
 
-        return file;
+        return new UpdateChapterResult(file, true, true);
+    }
+
+    /// <summary>
+    /// Same rule as <see cref="FolderChangeCheck"/>, so a folder it flags is not skipped here
+    /// </summary>
+    private bool HasFileChanged(MangaFile file, FileStamp onDisk)
+    {
+        if (file.Bytes != onDisk.Bytes) return true;
+        if (file.FileLastWriteTimeUtc == null) return fileService.HasFileBeenModifiedSince(file.FilePath, file.LastModified);
+
+        return !FolderChangeCheck.IsSameWriteTime(file.FileLastWriteTimeUtc.Value, onDisk.LastWriteTimeUtc);
     }
 
     private static int? GetGdsPageCount(GdsInfo? gdsInfo, string filePath)
@@ -1277,6 +1423,20 @@ public class ProcessSeries(
         if (gdsFile == null || gdsFile.Page <= 0) return null;
 
         return gdsFile.Page;
+    }
+
+    /// <summary>
+    /// kavita.yaml beside the first parsed file, else in the series folder (every file may be kept behind a placeholder)
+    /// </summary>
+    private static GdsInfo? GetGdsInfoForSeries(Series series, IList<ParserInfo> parsedInfos)
+    {
+        var firstFile = parsedInfos.FirstOrDefault(p => !p.IsPlaceholder && !string.IsNullOrEmpty(p.FullFilePath));
+        if (firstFile != null)
+        {
+            return GdsUtil.GetGdsInfoByFile(firstFile.FullFilePath);
+        }
+
+        return GdsUtil.GetGdsInfoBySeries(series);
     }
 
     private static GdsInfo? GetGdsInfoForVolume(GdsInfo? gdsInfo, IList<ParserInfo> infos)
@@ -1299,10 +1459,7 @@ public class ProcessSeries(
         var comicInfo = args.ComicInfo;
         var chapter = args.Chapter;
 
-        if (comicInfo == null) return;
-        var firstFile = chapter.Files.MinBy(x => x.Chapter);
-        if (firstFile == null ||
-            cacheHelper.IsFileUnmodifiedSinceCreationOrLastScan(chapter, args.ForceUpdate, firstFile)) return;
+        if (comicInfo == null || !(args.ForceUpdate || args.FileChanged)) return;
 
         var sw = Stopwatch.StartNew();
 

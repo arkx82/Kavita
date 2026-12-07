@@ -289,14 +289,24 @@ public class ParsingTests
     [Theory]
     [InlineData("__MACOSX/Love Hina - Special.jpg", true)]
     [InlineData("TEST/Love Hina - Special.jpg", false)]
-    [InlineData("__macosx/Love Hina/", false)]
+    [InlineData("__macosx/Love Hina/", true)]
     [InlineData("MACOSX/Love Hina/", false)]
     [InlineData("._Love Hina/Love Hina/", true)]
+    [InlineData("Love Hina/._Love Hina v01.cbz", true)]
     [InlineData("@Recently-Snapshot/Love Hina/", true)]
     [InlineData("@recycle/Love Hina/", true)]
-    [InlineData("E:/Test/__MACOSX/Love Hina/", true)]
-    [InlineData("E:/Test/.caltrash/Love Hina/", true)]
-    [InlineData("E:/Test/.yacreaderlibrary/Love Hina/", true)]
+    [InlineData("Test/__MACOSX/Love Hina/", true)]
+    [InlineData("Test/.caltrash/Love Hina/", true)]
+    [InlineData("Test/.yacreaderlibrary/Love Hina/", true)]
+    [InlineData("/volume1/Manga/Love Hina/@eaDir/Love Hina v01.cbz", true)]
+    [InlineData("/volume1/Manga/Love Hina/@eadir/Love Hina v01.cbz", true)]
+    [InlineData("/media/#recycle/Love Hina/Love Hina v01.cbz", true)]
+    [InlineData(@"D:\Manga\$RECYCLE.BIN\Love Hina v01.cbz", true)]
+    [InlineData("/tank/Manga/.zfs/snapshot/daily/Love Hina/Love Hina v01.cbz", true)]
+    [InlineData("/mnt/Manga/.Trash-1000/files/Love Hina v01.cbz", true)]
+    [InlineData("/mnt/Manga/@recycle-old/Love Hina v01.cbz", false)]
+    [InlineData("/mnt/Manga/Trash/Trash v01.cbz", false)]
+    [InlineData("/mnt/Manga/.hack Sign/.hack Sign v01.cbz", false)]
     public void HasBlacklistedFolderInPathTest(string inputPath, bool expected)
     {
         Assert.Equal(expected, HasBlacklistedFolderInPath(inputPath));
@@ -305,14 +315,38 @@ public class ParsingTests
     [Theory]
     [InlineData("/manga/1/1/1", "/manga/1/1/1")]
     [InlineData("/manga/1/1/1.jpg", "/manga/1/1/1.jpg")]
-    [InlineData(@"/manga/1/1\1.jpg", @"/manga/1/1/1.jpg")]
     [InlineData("/manga/1/1//1", "/manga/1/1/1")]
-    [InlineData("/manga/1\\1\\1", "/manga/1/1/1")]
-    [InlineData("C:/manga/1\\1\\1.jpg", "C:/manga/1/1/1.jpg")]
+    [InlineData("/manga///1", "/manga/1")]
     public void NormalizePathTest(string inputPath, string expected)
     {
         Assert.Equal(expected, NormalizePath(inputPath));
     }
+
+    [Theory]
+    [InlineData(@"/manga/1/1\1.jpg", "/manga/1/1/1.jpg", @"/manga/1/1\1.jpg")]
+    [InlineData(@"/manga/1\1\1", "/manga/1/1/1", @"/manga/1\1\1")]
+    [InlineData(@"C:/manga/1\1\1.jpg", "C:/manga/1/1/1.jpg", @"C:/manga/1\1\1.jpg")]
+    [InlineData(@"C:\manga\\\1.jpg", "C:/manga/1.jpg", @"C:\manga\\\1.jpg")]
+    [InlineData(@"/manga/DC Comics/\Superman-Birthright (2003)", "/manga/DC Comics/Superman-Birthright (2003)", @"/manga/DC Comics/\Superman-Birthright (2003)")]
+    [InlineData(@"/manga/Fate\Zero/Vol 1.cbz", "/manga/Fate/Zero/Vol 1.cbz", @"/manga/Fate\Zero/Vol 1.cbz")]
+    [InlineData(@"/manga//Fate\Zero", "/manga/Fate/Zero", @"/manga/Fate\Zero")]
+    public void NormalizePath_Backslash_IsASeparatorOnlyOnWindows(string inputPath, string onWindows, string onLinuxAndMac)
+    {
+        Assert.Equal(OperatingSystem.IsWindows() ? onWindows : onLinuxAndMac, NormalizePath(inputPath));
+    }
+
+    [Theory]
+    [InlineData(@"\\Server\Share\Manga\a.cbz", "//Server/Share/Manga/a.cbz", @"\\Server\Share\Manga\a.cbz")]
+    [InlineData("//Server/Share", "//Server/Share", "/Server/Share")]
+    [InlineData(@"\\\Server\Share", "//Server/Share", @"\\\Server\Share")]
+    [InlineData("////Server//Share", "//Server/Share", "/Server/Share")]
+    [InlineData("//manga/x", "//manga/x", "/manga/x")]
+    [InlineData("///manga/x", "//manga/x", "/manga/x")]
+    public void NormalizePath_LeadingDoubleSlash_IsUncOnlyOnWindows(string inputPath, string onWindows, string onLinuxAndMac)
+    {
+        Assert.Equal(OperatingSystem.IsWindows() ? onWindows : onLinuxAndMac, NormalizePath(inputPath));
+    }
+
 
     [Theory]
     [InlineData("The quick brown fox jumps over the lazy dog")]

@@ -20,7 +20,7 @@ public class BrowserHelperTests
     [InlineData("Mozilla/5.0 (Linux; Android 11; Pixel 5) KOReader/2023.10", ClientDeviceType.KoReader)]
     [InlineData("koreader/1.0", ClientDeviceType.KoReader)]
     [InlineData("KOREADER", ClientDeviceType.KoReader)]
-    [InlineData("Mozilla/5.0 (Linux; U; Android 2.0; en-us;) AppleWebKit/533.1 (KHTML, like Gecko) Version/4.0 Mobile Safari/533.1 (Kobo Touch)", ClientDeviceType.KoReader)]
+    [InlineData("Mozilla/5.0 (Linux; U; Android 2.0; en-us;) AppleWebKit/533.1 (KHTML, like Gecko) Version/4.0 Mobile Safari/533.1 (Kobo Touch)", ClientDeviceType.Kobo)]
     public void DetermineClientType_ReturnsKOReader_ForKOReaderUserAgents(string userAgent, ClientDeviceType expected)
     {
         var result = BrowserHelper.DetermineClientType(userAgent);
@@ -50,13 +50,17 @@ public class BrowserHelperTests
     }
 
     [Theory]
-    [InlineData("curl/7.68.0")]
-    [InlineData("PostmanRuntime/7.32.3")]
     [InlineData("SomeCustomClient/1.0")]
     public void DetermineClientType_ReturnsUnknown_ForUnrecognizedUserAgents(string userAgent)
     {
         var result = BrowserHelper.DetermineClientType(userAgent);
         Assert.Equal(ClientDeviceType.Unknown, result);
+    }
+
+    [Fact]
+    public void DetermineClientType_Okhttp_NotTooling()
+    {
+        Assert.NotEqual(ClientDeviceType.Tooling, BrowserHelper.DetermineClientType("okhttp/4.12.0"));
     }
 
     [Fact]

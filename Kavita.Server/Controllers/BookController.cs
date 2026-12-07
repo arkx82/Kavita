@@ -89,6 +89,7 @@ public class BookController(
             LibraryId = dto.LibraryId,
             IsSpecial = dto.IsSpecial,
             Pages = dto.Pages,
+            SeriesPublicationStatus = dto.SeriesPublicationStatus,
         };
 
 
@@ -178,7 +179,7 @@ public class BookController(
                 return Ok(await bookService.GetBookPageText(page, chapterId, path, baseUrl, ct));
             }
 
-            return Ok(await bookService.GetBookPage(UserId, page, chapterId, path, baseUrl, ptocBookmarks, annotations, ct));
+            return Ok(await bookService.GetBookPage(UserId, page, chapterId, path, chapter.Files.First().FilePath, baseUrl, ptocBookmarks, annotations, ct));
         }
         catch (KavitaException ex)
         {

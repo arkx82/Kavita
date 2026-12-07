@@ -26,6 +26,7 @@ using Kavita.Models.Entities.Enums;
 using Kavita.Models.Entities.Metadata;
 using Kavita.Models.Entities.MetadataMatching;
 using Kavita.Models.Entities.Person;
+using Kavita.Models.Extensions;
 using Kavita.Services.Comparators;
 using Kavita.Services.Extensions;
 using Kavita.Services.Helpers;
@@ -377,7 +378,7 @@ public class SeriesService(
     /// <param name="role"></param>
     public static async Task HandlePeopleUpdateAsync(SeriesMetadata metadata, ICollection<PersonDto> peopleDtos, PersonRole role, IUnitOfWork unitOfWork)
     {
-        // default: Cleanup this code so we aren't using UnitOfWork like this
+        // TODO: Cleanup this code so we aren't using UnitOfWork like this
 
         // Normalize all names from the DTOs
         var normalizedNames = peopleDtos
@@ -401,7 +402,7 @@ public class SeriesService(
             // Check if the person exists in the dictionary
             if (existingPeopleDictionary.TryGetValue(normalizedPersonName, out var p))
             {
-                // default: Should I add more controls here to map back?
+                // TODO: Should I add more controls here to map back?
                 if (personDto.AniListId > 0 && p.AniListId <= 0 && p.AniListId != personDto.AniListId)
                 {
                     p.AniListId = personDto.AniListId;
@@ -423,8 +424,7 @@ public class SeriesService(
                 MalId =  personDto.MalId,
                 HardcoverId = personDto.HardcoverId,
                 Description = personDto.Description,
-                Asin = personDto.Asin,
-                CoverImage = personDto.CoverImage,
+                Asin = personDto.Asin
             };
 
             peopleToAdd.Add(newPerson);
@@ -511,7 +511,7 @@ public class SeriesService(
             foreach (var s in series)
             {
                 await eventHub.SendMessageAsync(MessageFactory.SeriesRemoved,
-                    MessageFactory.SeriesRemovedEvent(s.Id, s.Name, s.LibraryId), false, ct);
+                    MessageFactory.SeriesRemovedEvent(s.Id, s.LibraryId), false, ct);
             }
 
             await unitOfWork.AppUserProgressRepository.CleanupAbandonedChapters(ct);
@@ -663,7 +663,7 @@ public class SeriesService(
             TotalCount = chapters.Count,
             UnreadCount = chapters.Count(c => c.Pages > 0 && c.PagesRead < c.Pages),
             LibraryType = libraryType,
-            // default: See if we can get the ContinueFrom here
+            // TODO: See if we can get the ContinueFrom here
         };
     }
 
@@ -1049,27 +1049,26 @@ public class SeriesService(
         var librariesUser = await unitOfWork.LibraryRepository.GetLibraryIdsForUserIdAsync(userId, ct: ct);
         var librariesRequestingUser = await unitOfWork.LibraryRepository.GetLibraryIdsForUserIdAsync(requestingUserId, ct: ct);
 
-        var libIds = librariesRequestingUser.Intersect(librariesUser);
+        var allowed = librariesUser.Intersect(librariesRequestingUser);
         if (socialPreferences.SocialLibraries.Count > 0)
-        {
-            libIds = libIds.Intersect(socialPreferences.SocialLibraries);
-        }
+            allowed = allowed.Intersect(socialPreferences.SocialLibraries);
 
-        var libraries = libIds.Select(id => id.ToString());
+        var librariesToHide = librariesUser.Except(allowed).Select(id => id.ToString()).ToList();
 
-        var ageRating = socialPreferences.SocialMaxAgeRating < requestingUser.AgeRestriction ? socialPreferences.SocialMaxAgeRating : requestingUser.AgeRestriction;
+        var ageRating = socialPreferences.SocialMaxAgeRating.MostRestrictive(requestingUser.AgeRestriction);
         var includeUnknowns = socialPreferences.SocialIncludeUnknowns && requestingUser.AgeRestrictionIncludeUnknowns;
 
-        List<SeriesFilterStatementDto> filters =
-        [
-            new()
-            {
-                Comparison = FilterComparison.Contains,
-                Field = SeriesFilterField.Libraries,
-                Value = string.Join(',', libraries),
-            }
+        List<SeriesFilterStatementDto> filters = [];
 
-        ];
+        if (librariesToHide.Count > 0)
+        {
+            filters.Add(new SeriesFilterStatementDto
+            {
+                Comparison = FilterComparison.NotContains,
+                Field = SeriesFilterField.Libraries,
+                Value = string.Join(',', librariesToHide),
+            });
+        }
 
         if (!includeUnknowns)
         {

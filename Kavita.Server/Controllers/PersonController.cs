@@ -29,9 +29,9 @@ public class PersonController(
     ILocalizationService localizationService,
     IMapper mapper,
     ICoverDbService coverDbService,
-    IImageService imageService,
     IEventHub eventHub,
-    IPersonService personService)
+    IPersonService personService,
+    IImageFileService imageFileService)
     : BaseApiController
 {
     [HttpGet]
@@ -133,7 +133,7 @@ public class PersonController(
     {
         var ct = HttpContext.RequestAborted;
         // This needs to get all people and update them equally
-        var person = await unitOfWork.PersonRepository.GetPersonById(dto.Id, PersonIncludes.Aliases, ct);
+        var person = await unitOfWork.PersonRepository.GetPersonById(dto.Id, PersonIncludes.Aliases | PersonIncludes.CoverImageFile, ct);
         if (person == null) return BadRequest(await localizationService.TranslateAsync(UserId, "person-doesnt-exist"));
 
         if (string.IsNullOrEmpty(dto.Name)) return BadRequest(await localizationService.TranslateAsync(UserId, "person-name-required"));
@@ -154,7 +154,7 @@ public class PersonController(
 
 
         person.Description = dto.Description ?? string.Empty;
-        person.CoverImageLocked = dto.CoverImageLocked;
+        await imageFileService.UpdateLockAsync(person, dto.CoverImageLocked, commit: false, ct: ct);
 
         if (dto.MalId is > 0)
         {
@@ -198,39 +198,6 @@ public class PersonController(
 
         return Ok(await coverDbService.GetPersonImageUrlAsync(person, ct) ?? string.Empty);
     }
-
-    /// <summary>
-    /// Attempts to download the cover from CoversDB
-    /// </summary>
-    /// <param name="personId"></param>
-    /// <returns></returns>
-    [PersonAccess]
-    [HttpPost("fetch-cover")]
-    public async Task<ActionResult<string>> DownloadCoverImage([FromQuery] int personId)
-    {
-        var ct = HttpContext.RequestAborted;
-        var settings = await unitOfWork.SettingsRepository.GetSettingsDtoAsync(ct);
-        var person = await unitOfWork.PersonRepository.GetPersonById(personId, ct: ct);
-        if (person == null) return BadRequest(await localizationService.TranslateAsync(UserId, "person-doesnt-exist"));
-
-        var personImage = await coverDbService.DownloadPersonImageAsync(person, settings.EncodeMediaAs, ct: ct);
-
-        if (string.IsNullOrEmpty(personImage))
-        {
-
-            return BadRequest(await localizationService.TranslateAsync(UserId, "person-image-doesnt-exist"));
-        }
-
-        person.CoverImage = personImage;
-        imageService.UpdateColorScape(person);
-        unitOfWork.PersonRepository.Update(person);
-
-        await unitOfWork.CommitAsync(ct);
-        await eventHub.SendMessageAsync(MessageFactory.CoverUpdate, MessageFactory.CoverUpdateEvent(person.Id, "person"), false, ct);
-
-        return Ok(personImage);
-    }
-
 
     /// <summary>
     /// Returns the top 20 series that the "person" is known for. This will use Average Rating when applicable (Kavita+ field), else it's a random sort
@@ -277,7 +244,7 @@ public class PersonController(
         if (src == null) return BadRequest();
 
         await personService.MergePeopleAsync(src, dst, ct);
-        await eventHub.SendMessageAsync(MessageFactory.PersonMerged, MessageFactory.PersonMergedMessage(dst, src), ct: ct);
+        await eventHub.SendMessageAsync(MessageFactory.PersonMerged, MessageFactory.PersonMergedEvent(dst, src), ct: ct);
 
         return Ok(mapper.Map<PersonDto>(dst));
     }
@@ -287,6 +254,7 @@ public class PersonController(
     /// </summary>
     /// <param name="dto">alias check request</param>
     /// <returns></returns>
+    [Authorize(Policy = PolicyGroups.AdminPolicy)]
     [HttpPost("valid-alias")]
     public async Task<ActionResult<bool>> IsValidAlias(PersonAliasCheckDto dto)
     {

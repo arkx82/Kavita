@@ -21,15 +21,18 @@ using Kavita.Models.Entities;
 using Kavita.Models.Entities.Enums;
 using Kavita.Models.Entities.Progress;
 using Kavita.Models.Entities.User;
+using Kavita.Models.Extensions;
+using Kavita.Models.Images;
 using Kavita.Services.Comparators;
 using Kavita.Services.Extensions;
 using Kavita.Services.Metadata;
 using Kavita.Services.Scanner;
-using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging;
+using Kavita.Services.Helpers;
 
 namespace Kavita.Services.Reading;
 
-public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger, IEventHub eventHub, IImageService imageService,
+public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger, IEventHub eventHub, IImagePipeline imagePipeline,
     IDirectoryService directoryService, IScrobblingService scrobblingService, IReadingSessionService readingSessionService,
     IClientInfoAccessor clientInfoAccessor, IEntityNamingService namingService,
     ILocalizationService localizationService, IBookService bookService)
@@ -59,12 +62,10 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
     /// <param name="ct"></param>
     public async Task MarkSeriesAsRead(AppUser user, int seriesId, CancellationToken ct = default)
     {
-        var volumes = await unitOfWork.VolumeRepository.GetVolumes(seriesId, ct);
-        user.Progresses ??= new List<AppUserProgress>();
-        foreach (var volume in volumes)
-        {
-            await MarkChaptersAsRead(user, seriesId, volume.Chapters, ct);
-        }
+        var volumes = await unitOfWork.VolumeRepository.GetVolumesForSeriesAsync(seriesId, ct: ct);
+        var chapters = volumes.SelectMany(v => v.Chapters).ToList();
+
+        await MarkChaptersAsRead(user, seriesId, chapters, ct);
     }
 
     /// <summary>
@@ -75,12 +76,10 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
     /// <param name="ct"></param>
     public async Task MarkSeriesAsUnread(AppUser user, int seriesId, CancellationToken ct = default)
     {
-        var volumes = await unitOfWork.VolumeRepository.GetVolumes(seriesId, ct);
-        user.Progresses ??= new List<AppUserProgress>();
-        foreach (var volume in volumes)
-        {
-            await MarkChaptersAsUnread(user, seriesId, volume.Chapters, ct);
-        }
+        var volumes = await unitOfWork.VolumeRepository.GetVolumesForSeriesAsync(seriesId, ct: ct);
+        var chapters = volumes.SelectMany(v => v.Chapters).ToList();
+
+        await MarkChaptersAsUnread(user, seriesId, chapters, ct);
     }
 
     /// <summary>
@@ -98,19 +97,23 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
         var series = await unitOfWork.SeriesRepository.GetSeriesByIdAsync(seriesId, ct: ct);
         if (series == null) throw new KavitaException("series-doesnt-exist");
 
+        var progresses = await unitOfWork.AppUserProgressRepository
+            .GetProgressesForChapters(user.Id, series.Id, chapters.Select(c => c.Id), ct);
+
         foreach (var chapter in chapters)
         {
-            var userProgress = GetUserProgressForChapter(user, chapter);
+            var userProgress = GetUserProgressForChapter(progresses, chapter);
 
             if (userProgress == null)
             {
-                user.Progresses.Add(new AppUserProgress
+                unitOfWork.AppUserProgressRepository.Add(new AppUserProgress
                 {
                     PagesRead = chapter.Pages,
                     VolumeId = chapter.VolumeId,
                     SeriesId = seriesId,
                     ChapterId = chapter.Id,
                     LibraryId = series.LibraryId,
+                    AppUserId = user.Id,
                 });
             }
             else
@@ -148,10 +151,13 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
     public async Task MarkChaptersAsUnread(AppUser user, int seriesId, IList<Chapter> chapters,
         CancellationToken ct = default)
     {
+        var progresses = await unitOfWork.AppUserProgressRepository
+            .GetProgressesForChapters(user.Id, seriesId, chapters.Select(c => c.Id), ct);
+
         var seenVolume = new Dictionary<int, bool>();
         foreach (var chapter in chapters)
         {
-            var userProgress = GetUserProgressForChapter(user, chapter);
+            var userProgress = GetUserProgressForChapter(progresses, chapter);
 
             if (userProgress == null) continue;
 
@@ -174,42 +180,23 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
         unitOfWork.UserRepository.Update(user);
     }
 
-    /// <summary>
-    /// Gets the User Progress for a given Chapter. This will handle any duplicates that might have occured in past versions and will delete them. Does not commit.
-    /// </summary>
-    /// <param name="user">Must have Progresses populated</param>
-    /// <param name="chapter"></param>
-    /// <returns></returns>
-    private AppUserProgress? GetUserProgressForChapter(AppUser user, Chapter chapter)
+    private AppUserProgress? GetUserProgressForChapter(List<AppUserProgress> progresses, Chapter chapter)
     {
-        AppUserProgress? userProgress = null;
-
-        if (user.Progresses == null)
+        var chapterProgresses = progresses.Where(x => x.ChapterId == chapter.Id).ToList();
+        if (chapterProgresses.Count > 1)
         {
-            //throw new ArgumentException("AppUser must have Progress on it"); // default: Figure out the impact of switching to a more dev experience exception
-            throw new KavitaException("progress-must-exist");
+            logger.LogInformation("Trying to save progress and multiple progress entries exist for chapter {ChapterId}, deleting and rewriting with highest progress rate",
+                chapter.Id);
+
+            var highestProgress = progresses.Max(x => x.PagesRead);
+            var firstProgress = progresses.OrderBy(p => p.LastModifiedUtc).First();
+            firstProgress.PagesRead = highestProgress;
+
+            unitOfWork.AppUserProgressRepository.RemoveRange(chapterProgresses.Where(x => x.Id != firstProgress.Id));
+            chapterProgresses = [firstProgress];
         }
 
-        try
-        {
-            userProgress = user.Progresses.SingleOrDefault(x => x.ChapterId == chapter.Id && x.AppUserId == user.Id);
-        }
-        catch (Exception)
-        {
-            // There is a very rare chance that user progress will duplicate current row. If that happens delete one with fewer pages
-            var progresses = user.Progresses.Where(x => x.ChapterId == chapter.Id && x.AppUserId == user.Id).ToList();
-            if (progresses.Count > 1)
-            {
-                var highestProgress = progresses.Max(x => x.PagesRead);
-                var firstProgress = progresses.OrderBy(p => p.LastModifiedUtc).First();
-                firstProgress.PagesRead = highestProgress;
-                user.Progresses = [firstProgress];
-                userProgress = user.Progresses.First();
-                logger.LogInformation("Trying to save progress and multiple progress entries exist, deleting and rewriting with highest progress rate: {@Progress}", userProgress);
-            }
-        }
-
-        return userProgress;
+        return chapterProgresses.FirstOrDefault();
     }
 
     /// <summary>
@@ -223,6 +210,14 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
     public async Task<bool> SaveReadingProgress(ProgressDto progressDto, int userId, bool saveToReadingSession = true,
         CancellationToken ct = default)
     {
+        if (!await unitOfWork.UserRepository.HasAccessToChapter(userId, progressDto.ChapterId, ct)) return false;
+
+        var parentIds = await unitOfWork.ChapterRepository.GetParentIdsForChapter(progressDto.ChapterId, ct);
+        if (parentIds == null) return false;
+        progressDto.VolumeId = parentIds.Value.VolumeId;
+        progressDto.SeriesId = parentIds.Value.SeriesId;
+        progressDto.LibraryId = parentIds.Value.LibraryId;
+
         // Don't let user save past total pages.
         var pageInfo = await CapPageToChapter(progressDto.ChapterId, progressDto.PageNum);
         progressDto.PageNum = pageInfo.Item1;
@@ -235,16 +230,29 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
 
             // Don't create an empty progress record if there isn't any progress. This prevents Last Read date from being updated when opening a chapter
             if (userProgress == null && progressDto.PageNum == 0) return true;
-            if (oldProgress == progressDto.PageNum && userProgress?.BookScrollId == progressDto.BookScrollId) return true;
 
-            logger.LogDebug("Saving Progress on Series {SeriesId}, Chapter {ChapterId} to Page {PageNum}", progressDto.SeriesId, progressDto.ChapterId, progressDto.PageNum);
+            // If a kobo span is present, always process updates
+            if (oldProgress == progressDto.PageNum
+                && userProgress?.BookScrollId == progressDto.BookScrollId
+                && userProgress?.KoboSpan == progressDto.KoboSpan)
+            {
+                return true;
+            }
+
+            // Remove KoboSpan on chapter completion to reduce amount of needed KoboSpan Syncs
+            // We will only start syncing them again if the book is read on a kobo afterwards
+            if (progressDto.PageNum >= totalPages)
+            {
+                progressDto.KoboSpan = null;
+            }
+
+            // Reconcile Kobo if we had Kobo progress and the update (UI) does not
+            var shouldSyncKoboSpan = string.IsNullOrEmpty(progressDto.KoboSpan) && !string.IsNullOrEmpty(userProgress?.KoboSpan);
+
+            logger.LogDebug("Saving Progress on Series {SeriesId}, Chapter {ChapterId} to Page {PageNum} - {BookScrollId} - {Kobo}",
+                progressDto.SeriesId, progressDto.ChapterId, progressDto.PageNum, progressDto.BookScrollId?.Sanitize(), progressDto.KoboSpan?.Sanitize());
             if (userProgress == null)
             {
-                // Create a user object
-                var userWithProgress = await unitOfWork.UserRepository.GetUserByIdAsync(userId, AppUserIncludes.Progress, ct);
-                if (userWithProgress == null) return false;
-
-                userWithProgress.Progresses ??= [];
                 userProgress = new AppUserProgress
                 {
                     PagesRead = progressDto.PageNum,
@@ -253,9 +261,11 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
                     ChapterId = progressDto.ChapterId,
                     LibraryId = progressDto.LibraryId,
                     BookScrollId = progressDto.BookScrollId,
+                    KoboSpan = progressDto.KoboSpan,
+                    AppUserId = userId,
                 };
-                userWithProgress.Progresses.Add(userProgress);
-                unitOfWork.UserRepository.Update(userWithProgress);
+
+                unitOfWork.AppUserProgressRepository.Add(userProgress);
             }
             else
             {
@@ -264,6 +274,8 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
                 userProgress.VolumeId = progressDto.VolumeId;
                 userProgress.LibraryId = progressDto.LibraryId;
                 userProgress.BookScrollId = progressDto.BookScrollId;
+                userProgress.KoboSpan = progressDto.KoboSpan;
+
                 unitOfWork.AppUserProgressRepository.Update(userProgress);
             }
 
@@ -273,6 +285,16 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
                 {
                     BackgroundJob.Enqueue(() => readingSessionService.UpdateProgress(userId, progressDto,
                         clientInfoAccessor.Current, clientInfoAccessor.CurrentDeviceId));
+                }
+
+                if (shouldSyncKoboSpan && !TaskScheduler.HasAlreadyEnqueuedTask<IKoboSyncService>(
+                        s => s.SyncXPathToKoboSpan(userProgress.Id, CancellationToken.None)))
+                {
+                    logger.LogTrace("Scheduling KoboSpan sync for {Id} - {ChapterId} - {UserId} in 5m",
+                        userProgress.Id, progressDto.ChapterId, userId);
+                    BackgroundJob.Schedule<IKoboSyncService>(
+                        s => s.SyncXPathToKoboSpan(userProgress.Id, CancellationToken.None)
+                        ,TimeSpan.FromMinutes(5));
                 }
 
                 await eventHub.SendMessageAsync(MessageFactory.UserProgressUpdate,
@@ -625,7 +647,7 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
         if (series.Format == MangaFormat.Epub)
         {
             // Get the word counts for all the pages
-            var pageCounts = await bookService.GetWordCountsPerPage(chapter.Files.First().FilePath, ct); // default: Cache
+            var pageCounts = await bookService.GetWordCountsPerPage(chapter.Files.First().FilePath, ct); // TODO: Cache
             if (pageCounts == null) return GetTimeEstimate(chapter.WordCount, 0, true);
 
             // Sum character counts for unread pages
@@ -645,6 +667,7 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
     public async Task<HourEstimateRangeDto> GetEstimateFromPageForChapter(int userId, int seriesId, int chapterId,
         int page, CancellationToken ct = default)
     {
+        // TODO: Pass down object instead of loading from DB
         var series = await unitOfWork.SeriesRepository.GetSeriesDtoByIdAsync(seriesId, userId, ct);
         var chapter = await unitOfWork.ChapterRepository.GetChapterDtoAsync(chapterId, userId, ct);
         if (series == null || chapter == null)
@@ -655,12 +678,12 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
         if (series.Format == MangaFormat.Epub)
         {
             // Get the word counts for all the pages
-            var pageCounts = await bookService.GetWordCountsPerPage(chapter.Files.First().FilePath, ct); // default: Cache
+            var pageCounts = await bookService.GetWordCountsPerPage(chapter.Files.First().FilePath, ct); // TODO: Cache
             if (pageCounts == null) return GetTimeEstimate(series.WordCount, 0, true);
 
             // Sum character counts for unread pages
             var toReadCharacters = pageCounts
-                .Where(kvp => kvp.Key >= page)
+                .Where(kvp => kvp.Key >= page && kvp.Key < chapter.PagesRead)
                 .Sum(kvp => kvp.Value);
 
             var progressCount = WordCountAnalyzerService.GetWordCount(toReadCharacters);
@@ -755,18 +778,20 @@ public class ReaderService(IUnitOfWork unitOfWork, ILogger<ReaderService> logger
         CancellationToken ct = default)
     {
         var outputDirectory =
-            directoryService.FileSystem.Path.Join(directoryService.TempDirectory, ImageService.GetThumbnailFormat(chapter.Id));
+            directoryService.FileSystem.Path.Join(directoryService.TempDirectory, ImageHelper.GetThumbnailFormat(chapter.Id));
         try
         {
-            var encodeFormat =
-                (await unitOfWork.SettingsRepository.GetSettingsDtoAsync(ct)).EncodeMediaAs;
+            var settings = await unitOfWork.SettingsRepository.GetSettingsDtoAsync(ct);
+            var policy = new ImagePolicy(settings.EncodeMediaAs, settings.CoverImageSize);
+            var extension = policy.Format.ForKind(ImageKind.ReaderPageThumb).GetExtension();
 
             if (!Directory.Exists(outputDirectory))
             {
                 var outputtedThumbnails = cachedImages
                     .Select((img, idx) =>
                         directoryService.FileSystem.Path.Join(outputDirectory,
-                            imageService.WriteCoverThumbnail(img, $"{idx}", outputDirectory, encodeFormat)))
+                            imagePipeline.Write(new ImageSource.FromFile(img), ImageKind.ReaderPageThumb, policy,
+                                outputDirectory, idx + extension).FileName))
                     .ToArray();
                 return CacheService.GetPageFromFiles(outputtedThumbnails, pageNum);
             }

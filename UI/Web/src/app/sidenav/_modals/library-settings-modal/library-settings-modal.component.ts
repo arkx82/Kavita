@@ -21,8 +21,9 @@ import {
   NgbTooltip
 } from '@ng-bootstrap/ng-bootstrap';
 import {ToastrService} from '@openng/ngx-toastr';
-import {skip, tap} from 'rxjs';
-import {takeUntilDestroyed, toObservable} from "@angular/core/rxjs-interop";
+import {finalize, map, skip, tap} from 'rxjs';
+import {takeUntilDestroyed, toObservable, toSignal} from "@angular/core/rxjs-interop";
+import {ServerService} from "../../../_services/server.service";
 import {NgTemplateOutlet} from "@angular/common";
 import {SentenceCasePipe} from "../../../_pipes/sentence-case.pipe";
 import {CoverImageChooserComponent} from "../../../cards/cover-image-chooser/cover-image-chooser.component";
@@ -69,6 +70,16 @@ import {FormFieldDirective} from "../../../_directives/form-field.directive";
 import {ValidationErrorsComponent} from "../../../shared/_components/validation-errors/validation-errors.component";
 import {disabled, form, FormField, required, validate} from "@angular/forms/signals";
 import {SettingSelectComponent} from "../../../settings/_components/setting-enum-select/setting-select.component";
+import {allFolderWatchModes, FolderWatchMode} from "../../../_models/library/folder-watch-mode";
+import {FolderWatchModePipe} from "../../../_pipes/folder-watch-mode.pipe";
+import {FolderWatchModeDescriptionPipe} from "../../../_pipes/folder-watch-mode-description.pipe";
+import {FolderWatchStatusPipe} from "../../../_pipes/folder-watch-status.pipe";
+import {FolderWatchStatus} from "../../../_models/library/folder-watch-status";
+import {FolderWatchMethod} from "../../../_models/library/folder-watch-method";
+import {FolderWatchStatusDetailPipe} from "../../../_pipes/folder-watch-status-detail.pipe";
+import {FolderWatchFallbackReasonPipe} from "../../../_pipes/folder-watch-fallback-reason.pipe";
+import {TagBadgeColor, TagBadgeComponent} from "../../../shared/tag-badge/tag-badge.component";
+import {LoadingComponent} from "../../../shared/loading/loading.component";
 
 enum StepID {
   General = 0,
@@ -81,7 +92,7 @@ interface FormModel {
   id: number;
   name: string;
   type: LibraryType;
-  folderWatching: boolean;
+  folderWatchMode: FolderWatchMode;
   includeInDashboard: boolean;
   includeInRecommended: boolean;
   includeInSearch: boolean;
@@ -104,7 +115,8 @@ interface FormModel {
   selector: 'app-library-settings-modal',
   imports: [NgbModalModule, NgbNavLink, NgbNavItem, NgbNavContent, NgbTooltip,
     SentenceCasePipe, NgbNav, NgbNavOutlet, CoverImageChooserComponent, TranslocoModule, DefaultDatePipe,
-    FileTypeGroupPipe, EditListComponent, SettingItemComponent, SettingSwitchComponent, SettingButtonComponent, LibraryTypeSubtitlePipe, NgTemplateOutlet, TypeaheadComponent, TabTitlePipe, MetadataProviderTitlePipe, UtcToLocalTimePipe, FormFieldDirective, ValidationErrorsComponent, FormField, SettingSelectComponent],
+    FileTypeGroupPipe, EditListComponent, SettingItemComponent, SettingSwitchComponent, SettingButtonComponent, LibraryTypeSubtitlePipe, NgTemplateOutlet, TypeaheadComponent, TabTitlePipe, MetadataProviderTitlePipe, UtcToLocalTimePipe, FormFieldDirective, ValidationErrorsComponent, FormField, SettingSelectComponent, FolderWatchModePipe, FolderWatchModeDescriptionPipe, FolderWatchStatusPipe,
+    FolderWatchStatusDetailPipe, FolderWatchFallbackReasonPipe, TagBadgeComponent, LoadingComponent],
   templateUrl: './library-settings-modal.component.html',
   styleUrls: ['./library-settings-modal.component.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush
@@ -124,6 +136,9 @@ export class LibrarySettingsModalComponent implements OnInit {
   protected readonly breakpointService = inject(BreakpointService);
   private readonly coverChooserConfigFactory = inject(CoverChooserConfigFactoryService);
   private readonly typeaheadSettingFactoryService = inject(TypeaheadConfigFactoryService);
+  private readonly serverService = inject(ServerService);
+
+  private readonly isWindowsServer = toSignal(this.serverService.getServerInfo().pipe(map(info => info.isWindows)), {initialValue: false});
 
   protected readonly LibraryType = LibraryType;
   protected readonly Tabs = Tabs;
@@ -147,7 +162,7 @@ export class LibrarySettingsModalComponent implements OnInit {
     defaultLanguage: "",
     enableMetadata: true,
     excludePatterns: [],
-    folderWatching: true,
+    folderWatchMode: FolderWatchMode.Automatic,
     folders: [],
     includeInDashboard: true,
     includeInRecommended: true,
@@ -210,6 +225,37 @@ export class LibrarySettingsModalComponent implements OnInit {
     return {title: this.libraryTypePipe.transform(f), value: f};
   }).sort((a, b) => a.title.localeCompare(b.title));
 
+  protected readonly folderWatchModes = allFolderWatchModes;
+
+  protected watchStatus = signal<FolderWatchStatus | null>(null);
+  protected isWatchStatusLoading = signal(false);
+  protected isRetryingWatch = signal(false);
+  /**
+   * The status describes the saved mode, so it hides while the select holds an unsaved one
+   */
+  protected readonly showWatchStatus = computed(() => (this.isWatchStatusLoading() || this.watchStatus() !== null)
+    && this.formGroup.folderWatchMode().value() === this.library()?.folderWatchMode);
+  protected readonly isWatchPolling = computed(() => {
+    const status = this.watchStatus();
+    return !!status?.enableFolderWatching
+      && (status.method === FolderWatchMethod.Polling || status.method === FolderWatchMethod.Failed);
+  });
+  /**
+   * Retry does nothing while the server has folder watching off, so the problem hides with it
+   */
+  protected readonly watchProblem = computed(() => {
+    const status = this.watchStatus();
+    return status?.enableFolderWatching ? status.reason : null;
+  });
+  protected readonly watchBadgeColor = computed<TagBadgeColor>(() => {
+    const status = this.watchStatus();
+    if (!status?.enableFolderWatching || status.method === FolderWatchMethod.Off) return 'secondary';
+    if (status.method === FolderWatchMethod.Trial || status.method === FolderWatchMethod.FileWatcher) return 'primary';
+    return 'default';
+  });
+  protected readonly watchBadgeFill = computed(() =>
+    this.watchStatus()?.enableFolderWatching && this.watchStatus()?.method === FolderWatchMethod.FileWatcher ? 'filled' : 'outline');
+
   languageSettings = signal<TypeaheadConfig<Language> | null>(null);
 
   setupStep = signal<StepID>(StepID.General);
@@ -251,8 +297,15 @@ export class LibrarySettingsModalComponent implements OnInit {
   }
 
   ngOnInit(): void {
-    if (this.library() !== undefined) {
+    const library = this.library();
+    if (library !== undefined) {
       this.isAddLibrary.set(false);
+      this.isWatchStatusLoading.set(true);
+      this.libraryService.getWatchStatus(library.id).pipe(
+        takeUntilDestroyed(this.destroyRef),
+        tap(status => this.watchStatus.set(status)),
+        finalize(() => this.isWatchStatusLoading.set(false))
+      ).subscribe();
     }
 
     this.chooserConfig.set(this.coverChooserConfigFactory.forLibrary(this.library()));
@@ -309,7 +362,7 @@ export class LibrarySettingsModalComponent implements OnInit {
       defaultLanguage: library.defaultLanguage,
       enableMetadata: library.enableMetadata,
       excludePatterns: library.excludePatterns,
-      folderWatching: library.folderWatching,
+      folderWatchMode: library.folderWatchMode,
       folders: library.folders,
       includeInDashboard: library.includeInDashboard,
       includeInRecommended: library.includeInRecommended,
@@ -346,7 +399,7 @@ export class LibrarySettingsModalComponent implements OnInit {
   forceScan() {
     this.libraryService.scan(this.library()!.id, true)
       .subscribe(() => {
-        this.toastr.info(translate('toasts.forced-scan-queued', {name: this.library!.name}));
+        this.toastr.info(translate('toasts.forced-scan-queued', {name: this.library()!.name}));
         this.close();
       });
   }
@@ -357,7 +410,6 @@ export class LibrarySettingsModalComponent implements OnInit {
     }
 
     const model = this.formModel();
-    model.folders = model.folders.map((item: string) => item.startsWith('\\') ? item.substring(1, item.length) : item);
 
     if (this.library() !== undefined) {
       if (model.type !== this.library()?.type) {
@@ -405,7 +457,8 @@ export class LibrarySettingsModalComponent implements OnInit {
     const modalRef = this.modalService.open(DirectoryPickerModalComponent);
     modalRef.closed.subscribe((closeResult: DirectoryPickerResult) => {
       if (closeResult.success) {
-        if (!this.formGroup.folders().value().includes(closeResult.folderPath)) {
+        const pickedKey = this.toFolderKey(closeResult.folderPath);
+        if (!this.formGroup.folders().value().some(f => this.toFolderKey(f) === pickedKey)) {
           this.formGroup.folders().value.update(x => [...x, closeResult.folderPath]);
           this.checkForFilesAtRoot(true);
         }
@@ -413,9 +466,31 @@ export class LibrarySettingsModalComponent implements OnInit {
     });
   }
 
+  retryFolderWatch() {
+    const library = this.library();
+    if (library === undefined) return;
+
+    this.isRetryingWatch.set(true);
+    this.libraryService.retryFolderWatch(library.id).pipe(
+      finalize(() => this.isRetryingWatch.set(false))
+    ).subscribe(status => {
+      this.watchStatus.set(status);
+      this.toastr.success(translate('library-settings-modal.watch-status-retried', {name: library.name}));
+    });
+  }
+
   removeFolder(folder: string) {
     this.formGroup.folders().value.update(x => [...x.filter(item => item !== folder)]);
     this.checkForFilesAtRoot();
+  }
+
+  // Same key as Library.FolderKey on the server, which follows the server's OS: the picker returns G:\Manga, saved roots come back as G:/Manga
+  private toFolderKey(folder: string) {
+    const isWindows = this.isWindowsServer();
+    const path = isWindows ? folder.replace(/\\/g, '/') : folder;
+    const collapsed = path.replace(/\/{2,}/g, '/');
+    const key = isWindows && path.startsWith('//') ? '/' + collapsed : collapsed;
+    return key.replace(/\/+$/, '');
   }
 
   handleFileTypeGroupChange($event: Event, group: FileTypeGroup) {

@@ -9,7 +9,6 @@ using Kavita.API.Services;
 using Kavita.Common;
 using Kavita.Database;
 using Kavita.Models.Constants;
-using Kavita.Models.Entities.Progress;
 using Kavita.Models.Entities.User;
 using Kavita.Server.Helpers;
 using Kavita.Server.Middleware;
@@ -27,7 +26,6 @@ using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 using Serilog;
-using MessageReceivedContext = Microsoft.AspNetCore.Authentication.JwtBearer.MessageReceivedContext;
 
 namespace Kavita.Server.Extensions;
 
@@ -128,15 +126,7 @@ public static class IdentityServiceExtensions
                 RoleClaimType = ClaimTypes.Role,
             };
 
-            options.Events = new JwtBearerEvents
-            {
-                OnMessageReceived = SetTokenFromQuery,
-                OnTokenValidated = ctx =>
-                {
-                    (ctx.Principal?.Identity as ClaimsIdentity)?.AddClaim(new Claim("AuthType", nameof(AuthenticationType.JWT)));
-                    return Task.CompletedTask;
-                }
-            };
+            options.Events = new JwtBearerEventsHelper();
         });
 
         // Add Bearer as an alias to LocalIdentity
@@ -149,6 +139,9 @@ public static class IdentityServiceExtensions
             AuthKeyAuthenticationOptions.SchemeName,
             _ => { });
 
+        auth.AddScheme<KoboDeviceAuthenticationOptions, KoboDeviceAuthenticationHandler>(
+            KoboDeviceAuthenticationOptions.SchemeName,
+            _ => { });
 
         services.AddAuthorizationBuilder()
             .AddPolicy(PolicyGroups.AdminPolicy, policy => policy.RequireRole(PolicyConstants.AdminRole))
@@ -227,6 +220,12 @@ public static class IdentityServiceExtensions
         auth.AddCookie(CookieAuthenticationDefaults.AuthenticationScheme);
         auth.AddOpenIdConnect(OpenIdConnect, options =>
         {
+            var openIdConnectConfiguration = configurationManager.GetSync();
+
+            var supportsFormPost = openIdConnectConfiguration?
+                .ResponseModesSupported
+                .Contains(OpenIdConnectResponseMode.FormPost) ?? true;
+
             options.Authority = settings.Authority;
             options.ClientId = settings.ClientId;
             options.ClientSecret = settings.Secret;
@@ -234,6 +233,7 @@ public static class IdentityServiceExtensions
 
             options.SignInScheme = CookieAuthenticationDefaults.AuthenticationScheme;
             options.ResponseType = OpenIdConnectResponseType.Code;
+            options.ResponseMode = supportsFormPost ? OpenIdConnectResponseMode.FormPost : OpenIdConnectResponseMode.Query;
             options.CallbackPath = OidcCallback;
             options.SignedOutCallbackPath = OidcLogoutCallback;
 
@@ -249,7 +249,7 @@ public static class IdentityServiceExtensions
             options.ClaimActions.MapJsonKey(ClaimTypes.GivenName, "given_name");
 
             options.Scope.Clear();
-            foreach (var scope in GetValidScopes(configurationManager, settings))
+            foreach (var scope in GetValidScopes(openIdConnectConfiguration, settings))
             {
                 options.Scope.Add(scope);
             }
@@ -260,33 +260,20 @@ public static class IdentityServiceExtensions
         return true;
     }
 
-    private static IEnumerable<string> GetValidScopes(
-        ConfigurationManager<OpenIdConnectConfiguration> configurationManager,
-        Configuration.OpenIdConnectSettings settings
-    )
+    private static IEnumerable<string> GetValidScopes(OpenIdConnectConfiguration? configuration, Configuration.OpenIdConnectSettings settings)
     {
         var scopes = OidcService.DefaultScopes;
 
-        ICollection<string> supportedScopes;
-        try
-        {
-            supportedScopes = configurationManager.GetConfigurationAsync()
-                .ConfigureAwait(false)
-                .GetAwaiter()
-                .GetResult()
-                .ScopesSupported;
-        }
-        catch (Exception ex)
+        if (configuration is null)
         {
             // Most idps will safely ignore invalid scopes (all except Authelia as far as I know), so we return them here
             // to have the least amount of impact on users
-            Log.Error(ex, "Failed to load OIDC configuration, scopes will not be filtered. This may cause issues with some idps.");
             return scopes.Concat(settings.CustomScopes);
         }
 
         return scopes.Where(scope =>
         {
-            if (supportedScopes.Contains(scope))
+            if (configuration.ScopesSupported.Contains(scope))
                 return true;
 
             Log.Warning("Scope {Scope} is configured, but not supported by your OIDC provider. Skipping", scope);
@@ -294,17 +281,4 @@ public static class IdentityServiceExtensions
         }).Concat(settings.CustomScopes);
     }
 
-    private static Task SetTokenFromQuery(MessageReceivedContext context)
-    {
-        var accessToken = context.Request.Query["access_token"];
-        var path = context.HttpContext.Request.Path;
-
-        // Only use query string based token on SignalR hubs
-        if (!string.IsNullOrEmpty(accessToken) && path.StartsWithSegments("/hubs"))
-        {
-            context.Token = accessToken;
-        }
-
-        return Task.CompletedTask;
-    }
 }

@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -9,14 +10,17 @@ using System.Threading.Tasks;
 using Kavita.API.Database;
 using Kavita.API.Repositories;
 using Kavita.API.Services;
+using Kavita.API.Services.Kobo;
 using Kavita.Common;
 using Kavita.Common.EnvironmentInfo;
 using Kavita.Models;
 using Kavita.Models.Constants;
 using Kavita.Models.DTOs.KavitaPlus.Scrobble;
+using Kavita.Models.DTOs.Kobo;
 using Kavita.Models.DTOs.Settings;
 using Kavita.Models.Entities;
 using Kavita.Models.Entities.Enums;
+using Kavita.Models.Entities.Kobo;
 using Kavita.Models.Entities.MetadataMatching;
 using Kavita.Models.Entities.User;
 using Microsoft.AspNetCore.Identity;
@@ -142,10 +146,23 @@ public static class Seed
         await unitOfWork.CommitAsync();
     }
 
+    /// <summary>
+    /// Server settings to use the default value of, if empty.
+    /// Reports of users with these as an empty value. I cannot figure out how they got it that way
+    /// See: https://github.com/Kareadita/Kavita/issues/5017
+    /// </summary>
+    private static readonly IReadOnlyList<ServerSettingKey> UseDefaultIfEmpty = [
+        ServerSettingKey.TaskScan,
+        ServerSettingKey.TaskBackup,
+        ServerSettingKey.TaskCleanup,
+        ServerSettingKey.TaskCblSync,
+        ServerSettingKey.TaskCompositeCovers,
+    ];
+
     public static async Task SeedSettings(IDataContext context, IDirectoryService directoryService)
     {
         await context.Database.EnsureCreatedAsync();
-        Defaults.DefaultSettings = [
+        ImmutableArray<ServerSetting> defaultSettings = [
             ..new List<ServerSetting>()
             {
                 new() {Key = ServerSettingKey.CacheDirectory, Value = directoryService.CacheDirectory},
@@ -153,6 +170,7 @@ public static class Seed
                 new() {Key = ServerSettingKey.TaskBackup, Value = "daily"},
                 new() {Key = ServerSettingKey.TaskCleanup, Value = "daily"},
                 new() {Key = ServerSettingKey.TaskCblSync, Value = "0 4 * * *"}, // 4am daily
+                new() {Key = ServerSettingKey.TaskCompositeCovers, Value = "0 5 * * *"}, // 5am daily, an hour after CBL sync
                 new() {Key = ServerSettingKey.LoggingLevel, Value = "Debug"},
                 new()
                 {
@@ -173,7 +191,7 @@ public static class Seed
                 new() {Key = ServerSettingKey.BookmarkDirectory, Value = directoryService.BookmarkDirectory},
                 new() {Key = ServerSettingKey.TotalBackups, Value = "30"},
                 new() {Key = ServerSettingKey.TotalLogs, Value = "30"},
-                new() {Key = ServerSettingKey.EnableFolderWatching, Value = "false"},
+                new() {Key = ServerSettingKey.EnableFolderWatching, Value = "true"},
                 new() {Key = ServerSettingKey.HostName, Value = string.Empty},
                 new() {Key = ServerSettingKey.EncodeMediaAs, Value = nameof(EncodeFormat.PNG)},
                 new() {Key = ServerSettingKey.LicenseKey, Value = string.Empty},
@@ -198,15 +216,23 @@ public static class Seed
                 new() {Key = ServerSettingKey.FirstInstallVersion, Value = BuildInfo.Version.ToString()},
                 new() {Key = ServerSettingKey.FirstInstallDate, Value = DateTime.UtcNow.ToString(CultureInfo.InvariantCulture)},
                 new() {Key = ServerSettingKey.StatsApiHits, Value = "0"},
+                new() {Key = ServerSettingKey.EnableKobo, Value = "true"},
+                new() {Key = ServerSettingKey.EnableKepubify, Value = "true"},
+                new() {Key = ServerSettingKey.DefaultKoboOptimizations, Value = JsonSerializer.Serialize(new KoboServerDefaultsDto())},
             }.ToArray()
         ];
+        Defaults.DefaultSettings = defaultSettings;
 
-        foreach (var defaultSetting in Defaults.DefaultSettings)
+        foreach (var defaultSetting in defaultSettings)
         {
             var existing = await context.ServerSetting.FirstOrDefaultAsync(s => s.Key == defaultSetting.Key);
             if (existing == null)
             {
                 await context.ServerSetting.AddAsync(defaultSetting);
+            }
+            else if (UseDefaultIfEmpty.Contains(defaultSetting.Key) && string.IsNullOrEmpty(existing.Value))
+            {
+                existing.Value = defaultSetting.Value;
             }
         }
 

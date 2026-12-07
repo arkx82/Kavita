@@ -2,7 +2,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using Hangfire;
 using Kavita.Models.Entities;
-using Kavita.Models.Entities.Enums;
 
 namespace Kavita.Services;
 
@@ -16,8 +15,8 @@ public interface IMetadataServiceGds
     Task GenerateCoversForSeries(int libraryId, int seriesId, bool forceUpdate = true, bool forceColorScape = false,
         GdsInfo? gdsInfo = null, CancellationToken ct = default);
 
-    Task GenerateCoversForSeries(Series series, EncodeFormat encodeFormat, CoverImageSize coverImageSize,
-        bool forceUpdate = false, bool forceColorScape = true, GdsInfo? gdsInfo = null, CancellationToken ct = default);
+    Task GenerateCoversForSeries(Series series, bool forceUpdate = false, bool forceColorScape = true, GdsInfo? gdsInfo = null,
+        CancellationToken ct = default);
 
     Task RemoveAbandonedMetadataKeys(CancellationToken ct = default);
 }

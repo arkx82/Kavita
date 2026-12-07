@@ -10,6 +10,7 @@ using Kavita.API.Services.SignalR;
 using Kavita.Database;
 using Kavita.Database.Tests;
 using Kavita.Models.Builders;
+using Kavita.Models.Constants;
 using Kavita.Models.DTOs.ReadingLists;
 using Kavita.Models.DTOs.ReadingLists.CBL;
 using Kavita.Models.DTOs.ReadingLists.CBL.V1;
@@ -35,10 +36,11 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
 
         var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), new MockFileSystem());
         var readingListService = new ReadingListService(unitOfWork, Substitute.For<ILogger<ReadingListService>>(),
-            Substitute.For<IEventHub>(), Substitute.For<IImageService>(), ds, new EntityNamingService());
+            new EntityNamingService(),
+            Substitute.For<IImageFileService>(), Substitute.For<ICompositeCoverService>());
 
         var readerService = new ReaderService(unitOfWork, Substitute.For<ILogger<ReaderService>>(),
-            Substitute.For<IEventHub>(), Substitute.For<IImageService>(),
+            Substitute.For<IEventHub>(), Substitute.For<IImagePipeline>(),
             new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), new MockFileSystem()),
             Substitute.For<IScrobblingService>(), Substitute.For<IReadingSessionService>(),
             Substitute.For<IClientInfoAccessor>(), Substitute.For<IEntityNamingService>(),
@@ -92,7 +94,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             readingList
         };
 
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1}, readingList);
         await unitOfWork.CommitAsync();
 
         Assert.Single(readingList.Items);
@@ -139,9 +141,9 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             readingList
         };
 
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1}, readingList);
         await unitOfWork.CommitAsync();
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {2}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {2}, readingList);
         await unitOfWork.CommitAsync();
 
         Assert.Equal(2, readingList.Items.Count);
@@ -200,7 +202,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             readingList
         };
 
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1, 2, 3}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1, 2, 3}, readingList);
         await unitOfWork.CommitAsync();
         Assert.Equal(3, readingList.Items.Count);
 
@@ -262,7 +264,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
         };
 
         // Existing (order, chapterId): (0, 1), (1, 2), (2, 3)
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1, 2, 3}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1, 2, 3}, readingList);
         await unitOfWork.CommitAsync();
         Assert.Equal(3, readingList.Items.Count);
 
@@ -338,7 +340,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             readingList
         };
 
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1, 2}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1, 2}, readingList);
         await unitOfWork.CommitAsync();
         Assert.Equal(2, readingList.Items.Count);
 
@@ -393,7 +395,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
 
         await context.SaveChangesAsync();
 
-        var user = await unitOfWork.UserRepository.GetUserByUsernameAsync("majora2007", AppUserIncludes.ReadingLists | AppUserIncludes.Progress);
+        var user = await unitOfWork.UserRepository.GetUserByUsernameAsync("majora2007", AppUserIncludes.ReadingLists);
         var readingList = new ReadingListBuilder("test").Build();
         Assert.NotNull(user);
         user.ReadingLists = new List<ReadingList>()
@@ -401,7 +403,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             readingList
         };
 
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1, 2, 3}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1, 2, 3}, readingList);
         await unitOfWork.CommitAsync();
         Assert.Equal(3, readingList.Items.Count);
 
@@ -415,6 +417,59 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
 
         Assert.Equal(2, readingList.Items.Count);
         Assert.DoesNotContain(readingList.Items, i => i.Id == 2);
+    }
+
+    [Fact]
+    public async Task RemoveFullyReadItems_ReindexesRemainingItemOrders()
+    {
+        var (unitOfWork, context, mapper) = await CreateDatabase();
+        var (readingListService, readerService) = Setup(unitOfWork, context, mapper);
+        context.AppUser.Add(new AppUser
+        {
+            UserName = "majora2007",
+            ReadingLists = new List<ReadingList>(),
+            Libraries = new List<Library>
+            {
+                new LibraryBuilder("Test LIb", LibraryType.Book)
+                    .WithSeries(new SeriesBuilder("Test")
+                        .WithMetadata(new SeriesMetadataBuilder().Build())
+                        .WithVolumes([
+
+                            new VolumeBuilder(Parser.LooseLeafVolume)
+                                .WithChapter(new ChapterBuilder("1").WithAgeRating(AgeRating.Everyone).Build())
+                                .WithChapter(new ChapterBuilder("2").WithAgeRating(AgeRating.Everyone).Build())
+                                .WithChapter(new ChapterBuilder("3").WithAgeRating(AgeRating.Everyone).Build())
+                                .Build()
+                        ])
+                        .Build())
+                    .Build()
+            }
+        });
+
+        await context.SaveChangesAsync();
+
+        var user = await unitOfWork.UserRepository.GetUserByUsernameAsync("majora2007", AppUserIncludes.ReadingLists);
+        var readingList = new ReadingListBuilder("test").Build();
+        Assert.NotNull(user);
+        user.ReadingLists = new List<ReadingList>() { readingList };
+
+        await readingListService.AddChaptersToReadingList([1, 2, 3], readingList);
+        await unitOfWork.CommitAsync();
+        Assert.Equal(3, readingList.Items.Count);
+
+        // Mark the middle item (order 1) as fully read
+        await readerService.MarkChaptersAsRead(user, 1,
+            (await unitOfWork.ChapterRepository.GetChaptersByIdsAsync([2])).ToList());
+        await unitOfWork.CommitAsync();
+
+        await readingListService.RemoveFullyReadItems(readingList.Id, user);
+
+        // Re-fetch from the database to see the persisted state
+        var postList = await unitOfWork.ReadingListRepository.GetReadingListByIdAsync(readingList.Id);
+        Assert.NotNull(postList);
+        var remaining = postList.Items.OrderBy(i => i.Order).ToList();
+        Assert.Equal(2, remaining.Count);
+        Assert.Equal([0, 1], remaining.Select(i => i.Order).ToArray());
     }
 
 
@@ -461,7 +516,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             readingList
         };
 
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1, 2}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1, 2}, readingList);
 
 
         unitOfWork.UserRepository.Update(user);
@@ -514,7 +569,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             readingList
         };
 
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1, 2}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1, 2}, readingList);
 
 
         unitOfWork.UserRepository.Update(user);
@@ -579,10 +634,10 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
         };
 
 
-        await readingListService.AddChaptersToReadingList(spiceAndWolf.Id, new List<int> {1, 2}, myTestReadingList);
-        await readingListService.AddChaptersToReadingList(othersidePicnic.Id, new List<int> {3, 4}, myTestReadingList);
-        await readingListService.AddChaptersToReadingList(spiceAndWolf.Id, new List<int> {1, 2}, myThirdTestReadingList);
-        await readingListService.AddChaptersToReadingList(othersidePicnic.Id, new List<int> {3, 4}, mySecondTestReadingList);
+        await readingListService.AddChaptersToReadingList(new List<int> {1, 2}, myTestReadingList);
+        await readingListService.AddChaptersToReadingList(new List<int> {3, 4}, myTestReadingList);
+        await readingListService.AddChaptersToReadingList(new List<int> {1, 2}, myThirdTestReadingList);
+        await readingListService.AddChaptersToReadingList(new List<int> {3, 4}, mySecondTestReadingList);
 
 
         unitOfWork.UserRepository.Update(user);
@@ -657,7 +712,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             readingList
         };
 
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1, 2}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1, 2}, readingList);
 
 
         unitOfWork.UserRepository.Update(user);
@@ -713,7 +768,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             readingList
         };
 
-        await readingListService.AddChaptersToReadingList(1, new List<int>() {1, 2}, readingList);
+        await readingListService.AddChaptersToReadingList(new List<int>() {1, 2}, readingList);
 
 
         unitOfWork.UserRepository.Update(user);
@@ -752,6 +807,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
             .Build()
         );
         context.AppUser.Add(new AppUserBuilder("admin", string.Empty)
+            .WithRole(PolicyConstants.AdminRole)
             .WithLibrary(library)
             .Build()
         );
@@ -815,7 +871,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
         Assert.NotNull(user);
 
         var list = await readingListService.CreateReadingListForUser(user, "Test List");
-        await readingListService.UpdateReadingList(list,
+        await readingListService.UpdateReadingList(user.Id, list,
             new UpdateReadingListDto()
             {
                 ReadingListId = list.Id, Promoted = true, Title = list.Title, Summary = list.Summary,
@@ -1194,7 +1250,7 @@ public class ReadingListServiceTests(ITestOutputHelper outputHelper): AbstractDb
     //     var user = await unitOfWork.UserRepository.GetUserByIdAsync(1, AppUserIncludes.ReadingLists);
     //     Assert.NotNull(user);
     //     var readingList = await readingListService.CreateReadingListForUser(user, "Fables");
-    //     Assert.True(await readingListService.AddChaptersToReadingList(1, new List<int>() {1, 3}, readingList));
+    //     Assert.True(await readingListService.AddChaptersToReadingList(new List<int>() {1, 3}, readingList));
     //     Assert.Equal(2, readingList.Items.Count);
     //
     //     // Attempt to import a Cbl with same reading list name

@@ -52,7 +52,7 @@ public class OpdsServiceTests(ITestOutputHelper testOutputHelper) : AbstractDbTe
         var ds = new DirectoryService(Substitute.For<ILogger<DirectoryService>>(), new FileSystem());
 
         var readerService = new ReaderService(unitOfWork, Substitute.For<ILogger<ReaderService>>(),
-            Substitute.For<IEventHub>(), Substitute.For<IImageService>(), ds,
+            Substitute.For<IEventHub>(), Substitute.For<IImagePipeline>(), ds,
             Substitute.For<IScrobblingService>(), Substitute.For<IReadingSessionService>(),
             Substitute.For<IClientInfoAccessor>(), Substitute.For<IEntityNamingService>(),
             Substitute.For<ILocalizationService>(), Substitute.For<IBookService>());
@@ -63,16 +63,15 @@ public class OpdsServiceTests(ITestOutputHelper testOutputHelper) : AbstractDbTe
         var namingService = new EntityNamingService();
 
         var readingListService = new ReadingListService(unitOfWork, Substitute.For<ILogger<ReadingListService>>(),
-            Substitute.For<IEventHub>(), Substitute.For<IImageService>(), Substitute.For<IDirectoryService>(),
-            namingService);
+            namingService, Substitute.For<IImageFileService>(),
+            Substitute.For<ICompositeCoverService>());
 
         var seriesService = new SeriesService(unitOfWork, Substitute.For<IEventHub>(), Substitute.For<ITaskScheduler>(),
             Substitute.For<ILogger<SeriesService>>(),
             localizationService, Substitute.For<IReadingListService>(), namingService);
 
         var opdsService = new OpdsService(unitOfWork, localizationService,
-            seriesService, Substitute.For<DownloadService>(),
-            ds, readerService, namingService, readingListService);
+            seriesService, ds, readerService, namingService, readingListService);
 
         return new Tuple<IOpdsService, IReaderService>(opdsService, readerService);
     }
@@ -120,7 +119,7 @@ public class OpdsServiceTests(ITestOutputHelper testOutputHelper) : AbstractDbTe
 
         await unitOfWork.CommitAsync();
 
-        var user = await unitOfWork.UserRepository.GetUserByIdAsync(1, AppUserIncludes.Progress | AppUserIncludes.WantToRead | AppUserIncludes.Collections);
+        var user = await unitOfWork.UserRepository.GetUserByIdAsync(1, AppUserIncludes.WantToRead | AppUserIncludes.Collections);
         Assert.NotNull(user);
 
         // Setup SideNav streams for library
@@ -1091,8 +1090,7 @@ public class OpdsServiceTests(ITestOutputHelper testOutputHelper) : AbstractDbTe
         context.Series.Add(series);
         await unitOfWork.CommitAsync();
 
-        var user = await unitOfWork.UserRepository.GetUserByIdAsync(1,
-            AppUserIncludes.Progress | AppUserIncludes.WantToRead | AppUserIncludes.Collections);
+        var user = await unitOfWork.UserRepository.GetUserByIdAsync(1, AppUserIncludes.WantToRead | AppUserIncludes.Collections);
         Assert.NotNull(user);
         user.SideNavStreams = new List<AppUserSideNavStream>
         {

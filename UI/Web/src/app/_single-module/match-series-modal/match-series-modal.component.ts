@@ -192,6 +192,11 @@ export class MatchSeriesModalComponent implements OnInit {
       this.matchInfo.set(res);
       this.formGroup.provider().value.set(res.metadataProvider);
       this.autoSelectExistingMatch(this.matches());
+
+      // Default is MangaBaka so the set above wouldn't trigger the search effect
+      if (res.metadataProvider === MetadataProvider.Mangabaka) {
+        this.search();
+      }
     });
 
     this.formGroup.dontMatch().value.set(this.series().dontMatch || false);
@@ -340,6 +345,19 @@ export class MatchSeriesModalComponent implements OnInit {
     this.seriesService.updateDontMatch(this.series().id, true).subscribe(() => {
       this.modalService.close(true);
     });
+  }
+
+  resetExternalIds() {
+    this.seriesService.resetExternalIds(this.series().id).pipe(
+      tap(() => {
+        this.selectedItem.set(null);
+        this.selectedEdition.set(null);
+        this.seriesService.getMatchInfo(this.series().id).subscribe(res => {
+          this.matchInfo.set(res);
+          this.search();
+        });
+      })
+    ).subscribe();
   }
 
   protected readonly MetadataProvider = MetadataProvider;

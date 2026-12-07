@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
+using System.IO.Abstractions;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,362 +12,429 @@ using Kavita.API.Services.Helpers;
 using Kavita.API.Services.SignalR;
 using Kavita.Common.Extensions;
 using Kavita.Common.Helpers;
-using Kavita.Models.DTOs.Settings;
 using Kavita.Models.DTOs.SignalR;
 using Kavita.Models.Entities;
 using Kavita.Models.Entities.Enums;
 using Kavita.Models.Entities.Interfaces;
-using Kavita.Services;
+using Kavita.Models.Images;
 using Kavita.Services.Comparators;
 using Kavita.Services.Extensions;
+using Kavita.Services.Scanner;
 using Microsoft.Extensions.Logging;
 
 namespace Kavita.Services;
 
-public class MetadataServiceGds : IMetadataServiceGds
+/// <summary>
+/// Cover generation for GDS libraries. Follows <see cref="MetadataService"/>, with kavita.yaml deciding each file's cover:
+/// <list type="bullet">
+/// <item><c>FIRST</c>: the file makes no cover of its own, it shares the series' first cover</item>
+/// <item><c>TEXT</c>: the file's own cover, made again whenever the chapter has none</item>
+/// <item>anything else: a base64 encoded image</item>
+/// </list>
+/// A cover.(jpg|png|webp) beside the files is the series cover
+/// </summary>
+public class MetadataServiceGds(
+    IUnitOfWork unitOfWork,
+    ILogger<MetadataServiceGds> logger,
+    IEventHub eventHub,
+    ICacheHelper cacheHelper,
+    IReadingItemService readingItemService,
+    IDirectoryService directoryService,
+    IImageFileService imageFileService,
+    IMediaErrorService mediaErrorService) : IMetadataServiceGds
 {
-    private const string TextCoverFallback = "text.png";
     public const string Name = "MetadataServiceGDS";
+    private const string GdsCoverFirst = "FIRST";
+    private const string GdsCoverText = "TEXT";
+    private static readonly string[] SeriesCoverExtensions = ["jpg", "png", "webp"];
 
-    private readonly IUnitOfWork _unitOfWork;
-    private readonly ILogger<MetadataServiceGds> _logger;
-    private readonly IEventHub _eventHub;
-    private readonly ICacheHelper _cacheHelper;
-    private readonly IReadingItemService _readingItemService;
-    private readonly IDirectoryService _directoryService;
-    private readonly IImageService _imageService;
-    private readonly IList<SignalRMessage> _updateEvents = new List<SignalRMessage>();
+    private readonly List<SignalRMessageDto> _updateEvents = [];
 
-    public MetadataServiceGds(IUnitOfWork unitOfWork, ILogger<MetadataServiceGds> logger, IEventHub eventHub,
-        ICacheHelper cacheHelper, IReadingItemService readingItemService, IDirectoryService directoryService,
-        IImageService imageService)
+    private async Task<bool> UpdateChapterCoverImageAsync(Chapter? chapter, bool forceUpdate, bool forceColorScape, GdsInfo? gdsInfo,
+        CancellationToken ct)
     {
-        _unitOfWork = unitOfWork;
-        _logger = logger;
-        _eventHub = eventHub;
-        _cacheHelper = cacheHelper;
-        _readingItemService = readingItemService;
-        _directoryService = directoryService;
-        _imageService = imageService;
-    }
+        if (chapter == null) return false;
 
-    private Task<bool> UpdateChapterCoverImage(Chapter chapter, bool forceUpdate, EncodeFormat encodeFormat, CoverImageSize coverImageSize,
-        bool forceColorScape = false, GdsInfo? gdsInfo = null)
-    {
-        if (chapter == null)
-        {
-            return Task.FromResult(false);
-        }
+        var firstFile = chapter.Files.MinBy(x => x.Chapter);
+        if (firstFile == null) return false;
 
-        var mangaFile = chapter.Files.MinBy(x => x.Chapter);
-        if (mangaFile == null)
-        {
-            return Task.FromResult(false);
-        }
+        await UnlockIfFileMissingAsync(chapter, ct);
 
-        var gdsCover = GetGdsCover(gdsInfo, mangaFile.FilePath);
-        var shouldReplaceTextFallback = !chapter.CoverImageLocked
-                                        && gdsCover == "TEXT"
-                                        && IsTextCoverFallback(chapter.CoverImage);
+        var gdsCover = GetGdsCover(gdsInfo, firstFile.FilePath);
+        var missingTextCover = !chapter.CoverImageLocked && gdsCover == GdsCoverText && chapter.CoverImageFile == null;
 
-        if (!shouldReplaceTextFallback && !_cacheHelper.ShouldUpdateCoverImage(_directoryService.FileSystem.Path.Join(_directoryService.CoverImageDirectory, chapter.CoverImage),
-                mangaFile, chapter.Created, forceUpdate, chapter.CoverImageLocked))
+        var sourceFile = directoryService.FileSystem.FileInfo.New(firstFile.FilePath);
+        if (!missingTextCover && !cacheHelper.ShouldUpdateCoverImage(CoverPath(chapter), HasCoverSourceChanged(chapter, sourceFile),
+                forceUpdate, chapter.CoverImageLocked))
         {
             if (NeedsColorSpace(chapter, forceColorScape))
             {
-                _imageService.UpdateColorScape(chapter);
-                _unitOfWork.ChapterRepository.Update(chapter);
+                await imageFileService.RefreshColorsAsync(chapter, commit: false, ct);
                 _updateEvents.Add(MessageFactory.CoverUpdateEvent(chapter.Id, MessageFactoryEntityTypes.Chapter));
             }
 
-            return Task.FromResult(false);
-        }
-
-        _logger.LogDebug("[MetadataServiceGDS] Generating cover image for {File}", mangaFile.FilePath);
-        var handledByGds = false;
-        var useFirstCover = false;
-        if (!string.IsNullOrEmpty(gdsCover))
-        {
-            if (gdsCover == "FIRST")
-            {
-                useFirstCover = true;
-            }
-            else if (gdsCover == "TEXT")
-            {
-                var generated = _readingItemService.GetCoverImage(mangaFile.FilePath,
-                    ImageService.GetChapterFormat(chapter.Id, chapter.VolumeId), mangaFile.Format, encodeFormat, coverImageSize);
-                chapter.CoverImage = string.IsNullOrEmpty(generated) ? TextCoverFallback : generated;
-                handledByGds = true;
-                _imageService.UpdateColorScape(chapter);
-                _unitOfWork.ChapterRepository.Update(chapter);
-            }
-            else
-            {
-                var filepath = Path.Join(_directoryService.CoverImageDirectory,
-                    ImageService.GetChapterFormat(chapter.Id, chapter.VolumeId)) + ".png";
-                handledByGds = GdsUtil.SaveCover(filepath, gdsCover);
-                _logger.LogDebug("[MetadataServiceGDS] Saved GDS cover for {Key} ({Handled})", Path.GetFileName(mangaFile.FilePath), handledByGds);
-                if (handledByGds)
-                {
-                    chapter.CoverImage = ImageService.GetChapterFormat(chapter.Id, chapter.VolumeId) + ".png";
-                    _imageService.UpdateColorScape(chapter);
-                    _unitOfWork.ChapterRepository.Update(chapter);
-                }
-            }
-        }
-
-        if (!useFirstCover)
-        {
-            if (!handledByGds)
-            {
-                _logger.LogWarning("[MetadataServiceGDS] Fallback cover generation for {File}", mangaFile.FilePath);
-                chapter.CoverImage = _readingItemService.GetCoverImage(mangaFile.FilePath,
-                    ImageService.GetChapterFormat(chapter.Id, chapter.VolumeId), mangaFile.Format, encodeFormat, coverImageSize);
-            }
-
-            _imageService.UpdateColorScape(chapter);
-            _unitOfWork.ChapterRepository.Update(chapter);
-            _updateEvents.Add(MessageFactory.CoverUpdateEvent(chapter.Id, MessageFactoryEntityTypes.Chapter));
-        }
-
-        return Task.FromResult(true);
-    }
-
-    private void UpdateChapterLastModified(Chapter chapter, bool forceUpdate)
-    {
-        var mangaFile = chapter.Files.MinBy(x => x.Chapter);
-        if (mangaFile != null && !_cacheHelper.IsFileUnmodifiedSinceCreationOrLastScan(chapter, forceUpdate, mangaFile))
-        {
-            mangaFile.UpdateLastModified();
-        }
-    }
-
-    private static bool NeedsColorSpace(IHasCoverImage? entity, bool force)
-    {
-        if (entity == null)
-        {
             return false;
         }
 
-        if (force)
+        // The series' first cover is shared to this chapter once the series is done
+        if (gdsCover == GdsCoverFirst) return true;
+
+        logger.LogDebug("[MetadataServiceGDS] Generating cover image for {File}", firstFile.FilePath);
+
+        if (!await TryWriteGdsChapterCoverAsync(chapter, firstFile, gdsCover, ct))
+        {
+            if (!string.IsNullOrEmpty(gdsCover))
+            {
+                logger.LogWarning("[MetadataServiceGDS] Fallback cover generation for {File}", firstFile.FilePath);
+            }
+
+            await WriteChapterCoverAsync(chapter, firstFile, ct);
+        }
+
+        if (sourceFile.Exists)
+        {
+            chapter.CoverFileWriteTimeUtc = sourceFile.LastWriteTimeUtc;
+        }
+
+        unitOfWork.ChapterRepository.Update(chapter);
+        _updateEvents.Add(MessageFactory.CoverUpdateEvent(chapter.Id, MessageFactoryEntityTypes.Chapter));
+
+        return true;
+    }
+
+    /// <returns>False when kavita.yaml has no usable cover for the file, so it is read from the file</returns>
+    private async Task<bool> TryWriteGdsChapterCoverAsync(Chapter chapter, MangaFile file, string? gdsCover, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(gdsCover)) return false;
+
+        if (gdsCover == GdsCoverText)
+        {
+            await WriteChapterCoverAsync(chapter, file, ct);
+            return true;
+        }
+
+        var bytes = DecodeBase64(gdsCover);
+        if (bytes == null) return false;
+
+        try
+        {
+            await imageFileService.SetCoverAsync(chapter, new ImageSource.FromBytes(bytes),
+                new CoverWrite(ImageOrigin.Scan, Lock: chapter.CoverImageLocked), commit: false, ct);
+            logger.LogDebug("[MetadataServiceGDS] Saved GDS cover for {Key}", directoryService.FileSystem.Path.GetFileName(file.FilePath));
+
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "[MetadataServiceGDS] The kavita.yaml cover for {File} could not be read", file.FilePath);
+            return false;
+        }
+    }
+
+    private static byte[]? DecodeBase64(string value)
+    {
+        try
+        {
+            return Convert.FromBase64String(value);
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+    }
+
+    /// <remarks>A cover that cannot be read clears the chapter, so the UI shows its placeholder as it always has</remarks>
+    private async Task WriteChapterCoverAsync(Chapter chapter, MangaFile file, CancellationToken ct)
+    {
+        using var cover = readingItemService.OpenCover(file.FilePath, file.Format);
+        if (cover == null)
+        {
+            await imageFileService.ClearCoverAsync(chapter, commit: false, ct);
+            return;
+        }
+
+        try
+        {
+            await imageFileService.SetCoverAsync(chapter, cover.Source,
+                new CoverWrite(ImageOrigin.Scan, Lock: chapter.CoverImageLocked), commit: false, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "[MetadataServiceGDS] The cover image in {File} could not be read. Defaulting to no cover image", file.FilePath);
+            var producer = file.Format switch
+            {
+                MangaFormat.Archive => MediaErrorProducer.ArchiveService,
+                MangaFormat.Epub or MangaFormat.Pdf or MangaFormat.Text => MediaErrorProducer.BookService,
+                _ => MediaErrorProducer.Scanner,
+            };
+            await mediaErrorService.ReportMediaIssueAsync(file.FilePath, producer, MediaErrorReason.CoverFailed, ex, ct);
+            await imageFileService.ClearCoverAsync(chapter, commit: false, ct);
+        }
+    }
+
+    private string CoverPath(IHasCoverImageFile entity) =>
+        directoryService.FileSystem.Path.Join(directoryService.CoverImageDirectory, entity.CoverImageFile?.FileName);
+
+    /// <summary>
+    /// Points the volume or series at its cover source's row, or clears it when the source has no cover
+    /// </summary>
+    private async Task ShareOrClearAsync(IHasCoverImageFile target, IHasCoverImageFile source, CancellationToken ct)
+    {
+        if (source.CoverImageFile == null)
+        {
+            await imageFileService.ClearCoverAsync(target, commit: false, ct);
+            return;
+        }
+
+        await imageFileService.ShareCoverAsync(target, source, lockBoth: false, commit: false, ct);
+    }
+
+    private async Task UnlockIfFileMissingAsync(IHasLockableCoverImageFile entity, CancellationToken ct)
+    {
+        if (!entity.CoverImageLocked || imageFileService.HasCoverFile(entity)) return;
+
+        await imageFileService.UpdateLockAsync(entity, false, commit: false, ct);
+    }
+
+    /// <remarks>A null stamp (no cover made since v0.9.2) counts as changed, so each cover is made once more</remarks>
+    private static bool HasCoverSourceChanged(Chapter chapter, IFileInfo source)
+    {
+        if (!source.Exists) return false;
+        return chapter.CoverFileWriteTimeUtc == null ||
+               !FolderChangeCheck.IsSameWriteTime(chapter.CoverFileWriteTimeUtc.Value, source.LastWriteTimeUtc);
+    }
+
+    private static bool NeedsColorSpace(IHasCoverImageFile entity, bool force)
+    {
+        var row = entity.CoverImageFile;
+        if (row == null) return false;
+        if (force) return true;
+
+        return string.IsNullOrEmpty(row.PrimaryColor) || string.IsNullOrEmpty(row.SecondaryColor);
+    }
+
+    private async Task<bool> UpdateVolumeCoverImageAsync(Volume? volume, bool forceUpdate, bool forceColorScape, CancellationToken ct)
+    {
+        if (volume == null) return false;
+
+        volume.Chapters ??= new List<Chapter>();
+        await UnlockIfFileMissingAsync(volume, ct);
+
+        var coverChapter = volume.CoverImageLocked ? null : GetVolumeCoverChapter(volume);
+        var coverMoved = coverChapter != null && !ReferenceEquals(coverChapter.CoverImageFile, volume.CoverImageFile);
+
+        if (!cacheHelper.ShouldUpdateCoverImage(CoverPath(volume), false, forceUpdate || coverMoved))
+        {
+            if (NeedsColorSpace(volume, forceColorScape))
+            {
+                await imageFileService.RefreshColorsAsync(volume, commit: false, ct);
+                _updateEvents.Add(MessageFactory.CoverUpdateEvent(volume.Id, MessageFactoryEntityTypes.Volume));
+            }
+
+            return false;
+        }
+
+        if (volume.CoverImageLocked)
+        {
+            await imageFileService.RefreshColorsAsync(volume, commit: false, ct);
+        }
+        else
+        {
+            if (coverChapter == null) return false;
+            await ShareOrClearAsync(volume, coverChapter, ct);
+        }
+
+        _updateEvents.Add(MessageFactory.CoverUpdateEvent(volume.Id, MessageFactoryEntityTypes.Volume));
+
+        return true;
+    }
+
+    private static Chapter? GetVolumeCoverChapter(Volume volume) =>
+        volume.Chapters.FirstOrDefault(x => x.MinNumber.Is(1f))
+        ?? volume.Chapters.MinBy(x => x.SortOrder, ChapterSortComparerDefaultFirst.Default);
+
+    private async Task UpdateSeriesCoverImageAsync(Series? series, bool forceUpdate, bool forceColorScape, CancellationToken ct)
+    {
+        if (series == null) return;
+
+        series.Volumes ??= [];
+        await UnlockIfFileMissingAsync(series, ct);
+
+        var folderCover = FindSeriesFolderCover(series);
+        if (folderCover != null)
+        {
+            await UpdateSeriesCoverFromFolderAsync(series, folderCover, forceUpdate, forceColorScape, ct);
+            return;
+        }
+
+        var coverSource = series.GetCoverSource();
+        var coverMoved = !series.CoverImageLocked && !ReferenceEquals(coverSource?.CoverImageFile, series.CoverImageFile);
+
+        if (!cacheHelper.ShouldUpdateCoverImage(CoverPath(series), false, forceUpdate || coverMoved, series.CoverImageLocked))
+        {
+            if (NeedsColorSpace(series, forceColorScape))
+            {
+                await imageFileService.RefreshColorsAsync(series, commit: false, ct);
+                _updateEvents.Add(MessageFactory.CoverUpdateEvent(series.Id, MessageFactoryEntityTypes.Series));
+            }
+
+            return;
+        }
+
+        if (coverSource == null)
+        {
+            await imageFileService.ClearCoverAsync(series, commit: false, ct);
+        }
+        else
+        {
+            await ShareOrClearAsync(series, coverSource, ct);
+        }
+
+        _updateEvents.Add(MessageFactory.CoverUpdateEvent(series.Id, MessageFactoryEntityTypes.Series));
+    }
+
+    /// <summary>
+    /// cover.(jpg|png|webp) in the folder of the series' first file
+    /// </summary>
+    private IFileInfo? FindSeriesFolderCover(Series series)
+    {
+        var firstFile = SeriesService.GetFirstChapterForMetadata(series)?.Files.FirstOrDefault();
+        var folder = firstFile == null ? null : directoryService.FileSystem.Path.GetDirectoryName(firstFile.FilePath);
+        if (string.IsNullOrEmpty(folder)) return null;
+
+        return SeriesCoverExtensions
+            .Select(ext => directoryService.FileSystem.FileInfo.New(directoryService.FileSystem.Path.Join(folder, $"cover.{ext}")))
+            .FirstOrDefault(file => file.Exists);
+    }
+
+    private async Task UpdateSeriesCoverFromFolderAsync(Series series, IFileInfo folderCover, bool forceUpdate, bool forceColorScape,
+        CancellationToken ct)
+    {
+        // The series keeps its own row for this cover, so a cover shared from a chapter is replaced
+        var inputHash = $"{folderCover.FullName}|{folderCover.Length}|{folderCover.LastWriteTimeUtc.Ticks}";
+        var isCurrent = series.CoverImageFile is { Kind: ImageKind.SeriesCover } row && row.InputHash == inputHash;
+
+        if (!cacheHelper.ShouldUpdateCoverImage(CoverPath(series), !isCurrent, forceUpdate, series.CoverImageLocked))
+        {
+            if (NeedsColorSpace(series, forceColorScape))
+            {
+                await imageFileService.RefreshColorsAsync(series, commit: false, ct);
+                _updateEvents.Add(MessageFactory.CoverUpdateEvent(series.Id, MessageFactoryEntityTypes.Series));
+            }
+
+            return;
+        }
+
+        try
+        {
+            await imageFileService.SetCoverAsync(series, new ImageSource.FromFile(folderCover.FullName),
+                new CoverWrite(ImageOrigin.Scan, Lock: series.CoverImageLocked, InputHash: inputHash), commit: false, ct);
+            _updateEvents.Add(MessageFactory.CoverUpdateEvent(series.Id, MessageFactoryEntityTypes.Series));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "[MetadataServiceGDS] The series cover {File} could not be read", folderCover.FullName);
+        }
+    }
+
+    /// <summary>
+    /// Text series, kavita.yaml's <c>first_cover</c> action or a .firstcover marker beside, above or two above the series folder
+    /// </summary>
+    private bool ShouldUseFirstCover(Series series, GdsInfo? gdsInfo)
+    {
+        if (series.Format == MangaFormat.Text) return true;
+
+        if (gdsInfo?.Action != null && gdsInfo.Action.TryGetValue("first_cover", out var firstCover) && firstCover == "true")
         {
             return true;
         }
 
-        return !string.IsNullOrEmpty(entity.CoverImage)
-               && (string.IsNullOrEmpty(entity.PrimaryColor) || string.IsNullOrEmpty(entity.SecondaryColor));
+        if (string.IsNullOrEmpty(series.FolderPath)) return false;
+
+        var path = directoryService.FileSystem.Path;
+        var parent = path.GetDirectoryName(series.FolderPath);
+        var grandParent = string.IsNullOrEmpty(parent) ? null : path.GetDirectoryName(parent);
+
+        return new[] { grandParent, parent, series.FolderPath }
+            .Where(folder => !string.IsNullOrEmpty(folder))
+            .Any(folder => path.Exists(path.Join(folder, ".firstcover")));
     }
 
-    private Task<bool> UpdateVolumeCoverImage(Volume? volume, bool forceUpdate, bool forceColorScape = false)
+    /// <summary>
+    /// Every unlocked volume and chapter shares the series cover, else the first chapter cover found
+    /// </summary>
+    private async Task ShareFirstCoverAsync(Series series, CancellationToken ct)
     {
-        if (volume == null)
-        {
-            return Task.FromResult(false);
-        }
+        IHasCoverImageFile? source = series.CoverImageFile != null
+            ? series
+            : series.Volumes.SelectMany(v => v.Chapters).FirstOrDefault(c => c.CoverImageFile != null);
+        if (source?.CoverImageFile == null) return;
 
-        if (!_cacheHelper.ShouldUpdateCoverImage(_directoryService.FileSystem.Path.Join(_directoryService.CoverImageDirectory, volume.CoverImage),
-                null, volume.Created, forceUpdate))
+        foreach (var volume in series.Volumes)
         {
-            if (NeedsColorSpace(volume, forceColorScape))
+            await ShareIfUnlockedAsync(volume, source, ct);
+            foreach (var chapter in volume.Chapters)
             {
-                _imageService.UpdateColorScape(volume);
-                _unitOfWork.VolumeRepository.Update(volume);
-                _updateEvents.Add(MessageFactory.CoverUpdateEvent(volume.Id, MessageFactoryEntityTypes.Volume));
-            }
-
-            return Task.FromResult(false);
-        }
-
-        volume.Chapters ??= new List<Chapter>();
-        var chapter = volume.Chapters.FirstOrDefault(x => x.MinNumber.Is(1f));
-        chapter ??= volume.Chapters.MinBy(x => x.SortOrder, ChapterSortComparerDefaultFirst.Default);
-        if (chapter == null)
-        {
-            return Task.FromResult(false);
-        }
-
-        volume.CoverImage = chapter.CoverImage;
-        _imageService.UpdateColorScape(volume);
-        _updateEvents.Add(MessageFactory.CoverUpdateEvent(volume.Id, MessageFactoryEntityTypes.Volume));
-        return Task.FromResult(true);
-    }
-
-    private Task UpdateSeriesCoverImage(Series? series, bool forceUpdate, bool forceColorScape = false)
-    {
-        if (series == null)
-        {
-            return Task.CompletedTask;
-        }
-
-        if (!_cacheHelper.ShouldUpdateCoverImage(_directoryService.FileSystem.Path.Join(_directoryService.CoverImageDirectory, series.CoverImage),
-                null, series.Created, forceUpdate, series.CoverImageLocked))
-        {
-            if (NeedsColorSpace(series, forceColorScape))
-            {
-                _imageService.UpdateColorScape(series);
-                _updateEvents.Add(MessageFactory.CoverUpdateEvent(series.Id, MessageFactoryEntityTypes.Series));
-            }
-
-            return Task.CompletedTask;
-        }
-
-        series.Volumes ??= new List<Volume>();
-        var firstFile = SeriesService.GetFirstChapterForMetadata(series)?.Files.FirstOrDefault();
-        if (firstFile == null)
-        {
-            return Task.CompletedTask;
-        }
-
-        var coverPath = Path.Join(Path.GetDirectoryName(firstFile.FilePath), "cover.jpg");
-        var coverName = $"_s{series.Id}.jpg";
-        if (!File.Exists(coverPath))
-        {
-            coverPath = Path.Join(Path.GetDirectoryName(firstFile.FilePath), "cover.png");
-            coverName = $"_s{series.Id}.png";
-            if (!File.Exists(coverPath))
-            {
-                coverPath = Path.Join(Path.GetDirectoryName(firstFile.FilePath), "cover.webp");
-                coverName = $"_s{series.Id}.webp";
+                await ShareIfUnlockedAsync(chapter, source, ct);
             }
         }
 
-        var outputPath = Path.Join(_directoryService.CoverImageDirectory, coverName);
-        var hasCover = false;
-        if (File.Exists(coverPath) && !File.Exists(outputPath))
-        {
-            File.Copy(coverPath, outputPath, overwrite: true);
-        }
-        else if (File.Exists(coverPath) && File.Exists(outputPath)
-                 && new FileInfo(coverPath).Length != new FileInfo(outputPath).Length)
-        {
-            File.Copy(coverPath, outputPath, overwrite: true);
-        }
-
-        if (!File.Exists(coverPath) && File.Exists(outputPath))
-        {
-            File.Delete(outputPath);
-            hasCover = false;
-        }
-
-        if (File.Exists(outputPath))
-        {
-            hasCover = true;
-            series.CoverImage = coverName;
-        }
-
-        if (!hasCover)
-        {
-            series.CoverImage = series.GetCoverImage();
-        }
-
-        _imageService.UpdateColorScape(series);
-        _updateEvents.Add(MessageFactory.CoverUpdateEvent(series.Id, MessageFactoryEntityTypes.Series));
-        return Task.CompletedTask;
+        await ShareIfUnlockedAsync(series, source, ct);
     }
 
-    private async Task ProcessSeriesCoverGen(Series series, bool forceUpdate, EncodeFormat encodeFormat, CoverImageSize coverImageSize,
-        bool forceColorScape = false, GdsInfo? gdsInfo = null)
+    private async Task ShareIfUnlockedAsync(IHasLockableCoverImageFile target, IHasCoverImageFile source, CancellationToken ct)
     {
-        _logger.LogDebug("[MetadataServiceGDS] Processing cover image generation for series: {SeriesName}", series.OriginalName);
+        if (target.CoverImageLocked || ReferenceEquals(target, source) ||
+            ReferenceEquals(target.CoverImageFile, source.CoverImageFile))
+        {
+            return;
+        }
+
+        await imageFileService.ShareCoverAsync(target, source, lockBoth: false, commit: false, ct);
+    }
+
+    private async Task ProcessSeriesCoverGen(Series series, bool forceUpdate, bool forceColorScape, GdsInfo? gdsInfo, CancellationToken ct)
+    {
+        logger.LogDebug("[MetadataServiceGDS] Processing cover image generation for series: {SeriesName}", series.OriginalName);
         try
         {
+            var totalVolumes = series.Volumes.Count;
             var volumeIndex = 0;
-            var firstVolumeUpdated = false;
+            var anyVolumeUpdated = false;
             foreach (var volume in series.Volumes)
             {
-                var firstChapterUpdated = false;
-                var index = 0;
+                var anyChapterUpdated = false;
                 foreach (var chapter in volume.Chapters)
                 {
-                    var chapterUpdated = await UpdateChapterCoverImage(chapter, forceUpdate, encodeFormat, coverImageSize, forceColorScape, gdsInfo);
-                    UpdateChapterLastModified(chapter, forceUpdate || chapterUpdated);
-                    if (index == 0 && chapterUpdated)
-                    {
-                        firstChapterUpdated = true;
-                    }
-
-                    index++;
+                    anyChapterUpdated |= await UpdateChapterCoverImageAsync(chapter, forceUpdate, forceColorScape, gdsInfo, ct);
                 }
 
-                if (volumeIndex == 0 && await UpdateVolumeCoverImage(volume, firstChapterUpdated || forceUpdate, forceColorScape))
-                {
-                    firstVolumeUpdated = true;
-                }
+                anyVolumeUpdated |= await UpdateVolumeCoverImageAsync(volume, anyChapterUpdated || forceUpdate, forceColorScape, ct);
+
+                await eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
+                    MessageFactory.CoverUpdateProgressEvent(series.LibraryId, volumeIndex / (float) totalVolumes, ProgressEventType.Started, series.Name), ct: ct);
 
                 volumeIndex++;
             }
 
-            var useFirstCover = series.Format == MangaFormat.Text;
-            if (gdsInfo?.Action != null && gdsInfo.Action.TryGetValue("first_cover", out var firstCover)
-                && firstCover == "true")
-            {
-                useFirstCover = true;
-            }
+            await UpdateSeriesCoverImageAsync(series, anyVolumeUpdated || forceUpdate, forceColorScape, ct);
 
-            if (!useFirstCover && (Path.Exists(Path.Join(Path.GetDirectoryName(Path.GetDirectoryName(series.FolderPath)), ".firstcover"))
-                                   || Path.Exists(Path.Join(Path.GetDirectoryName(series.FolderPath), ".firstcover"))
-                                   || Path.Exists(Path.Join(series.FolderPath, ".firstcover"))))
+            if (ShouldUseFirstCover(series, gdsInfo))
             {
-                useFirstCover = true;
+                await ShareFirstCoverAsync(series, ct);
             }
-
-            await UpdateSeriesCoverImage(series, firstVolumeUpdated || forceUpdate, forceColorScape);
-            if (!useFirstCover)
-            {
-                return;
-            }
-
-            var coverImage = IsTextCoverFallback(series.CoverImage) ? null : series.CoverImage;
-            if (coverImage == null)
-            {
-                foreach (var volume in series.Volumes)
-                {
-                    foreach (var chapter in volume.Chapters)
-                    {
-                        if (!IsTextCoverFallback(chapter.CoverImage))
-                        {
-                            coverImage = chapter.CoverImage;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (coverImage == null)
-            {
-                return;
-            }
-
-            foreach (var volume in series.Volumes)
-            {
-                volume.CoverImage = coverImage;
-                foreach (var chapter in volume.Chapters)
-                {
-                    chapter.CoverImage = coverImage;
-                }
-            }
-
-            series.CoverImage = coverImage;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "[MetadataServiceGDS] There was an exception during cover generation for {SeriesName} ", series.Name);
+            logger.LogError(ex, "[MetadataServiceGDS] There was an exception during cover generation for {SeriesName} ", series.Name);
         }
     }
 
-    private static bool IsTextCoverFallback(string? coverImage)
+    private string? GetGdsCover(GdsInfo? gdsInfo, string filePath)
     {
-        return string.IsNullOrEmpty(coverImage) || coverImage.Equals(TextCoverFallback, StringComparison.OrdinalIgnoreCase);
-    }
+        if (gdsInfo == null) return null;
 
-    private static string? GetGdsCover(GdsInfo? gdsInfo, string filePath)
-    {
-        if (gdsInfo == null)
-        {
-            return null;
-        }
-
-        var fileName = Path.GetFileName(filePath);
+        var fileName = directoryService.FileSystem.Path.GetFileName(filePath);
         return GdsUtil.GetGdsFile(gdsInfo, fileName)?.Cover;
     }
 
@@ -376,125 +443,120 @@ public class MetadataServiceGds : IMetadataServiceGds
     public async Task GenerateCoversForLibrary(int libraryId, bool forceUpdate = false, bool forceColorScape = false,
         CancellationToken ct = default)
     {
-        var library = await _unitOfWork.LibraryRepository.GetLibraryForIdAsync(libraryId, ct: ct);
-        if (library == null || library.Type != LibraryType.GDS)
-        {
-            return;
-        }
+        var library = await unitOfWork.LibraryRepository.GetLibraryForIdAsync(libraryId, ct: ct);
+        if (library == null || library.Type != LibraryType.GDS) return;
 
-        _logger.LogInformation("[MetadataServiceGDS] Beginning cover generation refresh of {LibraryName}", library.Name);
+        logger.LogInformation("[MetadataServiceGDS] Beginning cover generation refresh of {LibraryName}", library.Name);
         _updateEvents.Clear();
-        var chunkInfo = await _unitOfWork.SeriesRepository.GetChunkInfoAsync(library.Id, ct);
+
+        var chunkInfo = await unitOfWork.SeriesRepository.GetChunkInfoAsync(library.Id, ct);
         var stopwatch = Stopwatch.StartNew();
         long totalTime = 0;
-        _logger.LogInformation("[MetadataServiceGDS] Refreshing Library {LibraryName} for cover generation. Total Items: {TotalSize}. Total Chunks: {TotalChunks} with {ChunkSize} size",
+        logger.LogInformation("[MetadataServiceGDS] Refreshing Library {LibraryName} for cover generation. Total Items: {TotalSize}. Total Chunks: {TotalChunks} with {ChunkSize} size",
             library.Name, chunkInfo.TotalSize, chunkInfo.TotalChunks, chunkInfo.ChunkSize);
-        await _eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
+        await eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
             MessageFactory.CoverUpdateProgressEvent(library.Id, 0F, ProgressEventType.Started, $"Starting {library.Name}"), ct: ct);
 
-        var settings = await _unitOfWork.SettingsRepository.GetSettingsDtoAsync(ct);
-        var encodeFormat = settings.EncodeMediaAs;
-        var coverImageSize = settings.CoverImageSize;
         for (var chunk = 1; chunk <= chunkInfo.TotalChunks; chunk++)
         {
             if (chunkInfo.TotalChunks == 0) continue;
             totalTime += stopwatch.ElapsedMilliseconds;
             stopwatch.Restart();
 
-            _logger.LogDebug("[MetadataServiceGDS] Processing chunk {ChunkNumber} / {TotalChunks} with size {ChunkSize}. Series ({SeriesStart} - {SeriesEnd})",
+            logger.LogDebug("[MetadataServiceGDS] Processing chunk {ChunkNumber} / {TotalChunks} with size {ChunkSize}. Series ({SeriesStart} - {SeriesEnd})",
                 chunk, chunkInfo.TotalChunks, chunkInfo.ChunkSize, chunk * chunkInfo.ChunkSize, (chunk + 1) * chunkInfo.ChunkSize);
 
-            var nonLibrarySeries = await _unitOfWork.SeriesRepository.GetFullSeriesForLibraryIdAsync(library.Id,
+            var nonLibrarySeries = await unitOfWork.SeriesRepository.GetFullSeriesForLibraryIdAsync(library.Id,
                 new UserParams { PageNumber = chunk, PageSize = chunkInfo.ChunkSize }, ct);
-            _logger.LogDebug("[MetadataServiceGDS] Fetched {SeriesCount} series for refresh", nonLibrarySeries.Count);
+            logger.LogDebug("[MetadataServiceGDS] Fetched {SeriesCount} series for refresh", nonLibrarySeries.Count);
 
             var seriesIndex = 0;
             foreach (var series in nonLibrarySeries)
             {
                 var index = (chunk - 1) * chunkInfo.ChunkSize + seriesIndex;
                 var progress = Math.Max(0F, Math.Min(1F, index * 1F / chunkInfo.TotalSize));
-                await _eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
+                await eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
                     MessageFactory.CoverUpdateProgressEvent(library.Id, progress, ProgressEventType.Updated, series.Name), ct: ct);
 
                 try
                 {
                     var gdsInfo = GdsUtil.GetGdsInfoBySeries(series);
-                    await ProcessSeriesCoverGen(series, forceUpdate, encodeFormat, coverImageSize, forceColorScape, gdsInfo);
+                    await ProcessSeriesCoverGen(series, forceUpdate, forceColorScape, gdsInfo, ct);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "[MetadataServiceGDS] There was an exception during cover generation refresh for {SeriesName}", series.Name);
+                    logger.LogError(ex, "[MetadataServiceGDS] There was an exception during cover generation refresh for {SeriesName}", series.Name);
                 }
 
                 seriesIndex++;
             }
 
-            await _unitOfWork.CommitAsync(ct);
+            await unitOfWork.CommitAsync(ct);
+            imageFileService.DeleteReplacedFiles();
             await FlushEvents(ct);
-            _logger.LogInformation("[MetadataServiceGDS] Processed {SeriesStart} - {SeriesEnd} out of {TotalSeries} series in {ElapsedScanTime} milliseconds for {LibraryName}",
+
+            logger.LogInformation("[MetadataServiceGDS] Processed {SeriesStart} - {SeriesEnd} out of {TotalSeries} series in {ElapsedScanTime} milliseconds for {LibraryName}",
                 chunk * chunkInfo.ChunkSize, chunk * chunkInfo.ChunkSize + nonLibrarySeries.Count, chunkInfo.TotalSize, stopwatch.ElapsedMilliseconds, library.Name);
         }
 
-        await _eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
+        await eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
             MessageFactory.CoverUpdateProgressEvent(library.Id, 1F, ProgressEventType.Ended, "Complete"), ct: ct);
-        _logger.LogInformation("[MetadataServiceGDS] Updated covers for {SeriesNumber} series in library {LibraryName} in {ElapsedMilliseconds} milliseconds total",
+        logger.LogInformation("[MetadataServiceGDS] Updated covers for {SeriesNumber} series in library {LibraryName} in {ElapsedMilliseconds} milliseconds total",
             chunkInfo.TotalSize, library.Name, totalTime);
     }
 
     public async Task RemoveAbandonedMetadataKeys(CancellationToken ct = default)
     {
-        await _unitOfWork.TagRepository.RemoveAllTagNoLongerAssociated();
-        await _unitOfWork.PersonRepository.RemoveAllPeopleNoLongerAssociated();
-        await _unitOfWork.GenreRepository.RemoveAllGenreNoLongerAssociated();
-        await _unitOfWork.CollectionTagRepository.RemoveCollectionsWithoutSeries();
-        await _unitOfWork.AppUserProgressRepository.CleanupAbandonedChapters();
+        await unitOfWork.TagRepository.RemoveAllTagNoLongerAssociated(ct);
+        await unitOfWork.PersonRepository.RemoveAllPeopleNoLongerAssociated(ct);
+        await unitOfWork.GenreRepository.RemoveAllGenreNoLongerAssociated(ct: ct);
+        await unitOfWork.CollectionTagRepository.RemoveCollectionsWithoutSeries(ct);
+        await unitOfWork.AppUserProgressRepository.CleanupAbandonedChapters(ct);
     }
 
-    public async Task GenerateCoversForSeries(int libraryId, int seriesId, bool forceUpdate = true, bool forceColorScape = true,
+    public async Task GenerateCoversForSeries(int libraryId, int seriesId, bool forceUpdate = true, bool forceColorScape = false,
         GdsInfo? gdsInfo = null, CancellationToken ct = default)
     {
-        var series = await _unitOfWork.SeriesRepository.GetFullSeriesForSeriesIdAsync(seriesId, ct);
+        var series = await unitOfWork.SeriesRepository.GetFullSeriesForSeriesIdAsync(seriesId, ct);
         if (series == null)
         {
-            _logger.LogError("[MetadataServiceGDS] Series {SeriesId} was not found on Library {LibraryId}", seriesId, libraryId);
+            logger.LogError("[MetadataServiceGDS] Series {SeriesId} was not found on Library {LibraryId}", seriesId, libraryId);
             return;
         }
 
-        gdsInfo ??= GdsUtil.GetGdsInfoBySeries(series);
-        var settings = await _unitOfWork.SettingsRepository.GetSettingsDtoAsync(ct);
-        var encodeFormat = settings.EncodeMediaAs;
-        var coverImageSize = settings.CoverImageSize;
-        await GenerateCoversForSeries(series, encodeFormat, coverImageSize, forceUpdate, forceColorScape, gdsInfo, ct);
+        await GenerateCoversForSeries(series, forceUpdate, forceColorScape, gdsInfo ?? GdsUtil.GetGdsInfoBySeries(series), ct);
     }
 
-    public async Task GenerateCoversForSeries(Series series, EncodeFormat encodeFormat, CoverImageSize coverImageSize, bool forceUpdate = false,
-        bool forceColorScape = true, GdsInfo? gdsInfo = null, CancellationToken ct = default)
+    public async Task GenerateCoversForSeries(Series series, bool forceUpdate = false, bool forceColorScape = true, GdsInfo? gdsInfo = null,
+        CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
-        await _eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
+        await eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
             MessageFactory.CoverUpdateProgressEvent(series.LibraryId, 0F, ProgressEventType.Started, series.Name), ct: ct);
 
-        await ProcessSeriesCoverGen(series, forceUpdate, encodeFormat, coverImageSize, forceColorScape, gdsInfo);
-        if (_unitOfWork.HasChanges())
+        await ProcessSeriesCoverGen(series, forceUpdate, forceColorScape, gdsInfo, ct);
+        if (unitOfWork.HasChanges())
         {
-            await _unitOfWork.CommitAsync(ct);
-            _logger.LogInformation("[MetadataServiceGDS] Updated covers for {SeriesName} in {ElapsedMilliseconds} milliseconds",
+            await unitOfWork.CommitAsync(ct);
+            logger.LogInformation("[MetadataServiceGDS] Updated covers for {SeriesName} in {ElapsedMilliseconds} milliseconds",
                 series.Name, sw.ElapsedMilliseconds);
         }
 
-        await _eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
+        imageFileService.DeleteReplacedFiles();
+
+        await eventHub.SendMessageAsync(MessageFactory.NotificationProgress,
             MessageFactory.CoverUpdateProgressEvent(series.LibraryId, 1F, ProgressEventType.Ended, series.Name), ct: ct);
-        await _eventHub.SendMessageAsync(MessageFactory.CoverUpdate,
+        await eventHub.SendMessageAsync(MessageFactory.CoverUpdate,
             MessageFactory.CoverUpdateEvent(series.Id, MessageFactoryEntityTypes.Series), false, ct);
         await FlushEvents(ct);
     }
 
     private async Task FlushEvents(CancellationToken ct = default)
     {
-        _logger.LogDebug("Dispatching {Count} update events", _updateEvents.Count);
+        logger.LogDebug("Dispatching {Count} update events", _updateEvents.Count);
         foreach (var updateEvent in _updateEvents)
         {
-            await _eventHub.SendMessageAsync(MessageFactory.CoverUpdate, updateEvent, false, ct);
+            await eventHub.SendMessageAsync(MessageFactory.CoverUpdate, updateEvent, false, ct);
         }
 
         _updateEvents.Clear();

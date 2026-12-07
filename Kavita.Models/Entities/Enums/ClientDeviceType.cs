@@ -23,5 +23,12 @@ public enum ClientDeviceType
     /// Generic fallback to anything consuming opds/ url
     /// </summary>
     [Description("OPDS Client")]
-    OpdsClient = 6
+    OpdsClient = 6,
+    [Description("Kobo")]
+    Kobo = 7,
+    /// <summary>
+    /// Scripts and API tools, such as Postman, curl, Python or PowerShell
+    /// </summary>
+    [Description("Tooling")]
+    Tooling = 8,
 }

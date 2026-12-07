@@ -57,7 +57,6 @@
     "volume-doesnt-exist": "Le volume n'existe pas",
     "bookmarks-empty": "Les marque-pages ne peuvent pas être vides",
     "no-cover-image": "Aucune image de couverture",
-    "bookmark-doesnt-exist": "Ce marque-page n'existe pas",
     "must-be-defined": "{0} doit être défini",
     "invalid-filename": "Nom de fichier invalide",
     "file-doesnt-exist": "Le fichier n'existe pas",
@@ -79,7 +78,6 @@
     "browse-on-deck": "Parcourir Ce que vous avez commencé",
     "browse-libraries": "Parcourir par Bibliothèques",
     "query-required": "Vous devez fournir un paramètre de requête",
-    "encode-as-warning": "Impossible de convertir en PNG. Pour les couvertures, utilisez l'option Actualiser les couvertures. Les Marque-pages et favicons ne peuvent pas être encodée a nouveau.",
     "stats-permission-denied": "Vous n'êtes pas autorisé à consulter les statistiques d'un autre utilisateur",
     "generic-reading-list-update": "Erreur lors de la mise à jour de la liste de lecture",
     "pdf-doesnt-exist": "PDF non existant alors qu'il devrait l'être",
@@ -287,5 +285,15 @@
     "scrobble-provider-not-setup": "Le fournisseur de Scrobble {0} n'est pas configuré",
     "mappings-re-run-in-progress": "Une demande de mappages de métadonnées est en cours de traitement. Attendez qu'il soit complet pour faire la demande",
     "mappings-re-run-no-libraries-selected": "Votre demande doit inclure au moins 1 bibliothèque",
-    "mappings-re-run-libraries-overlap": "ExcludedLibraries et IncludedLibraries ne peut pas contenir les mêmes bibliothèques"
+    "mappings-re-run-libraries-overlap": "ExcludedLibraries et IncludedLibraries ne peut pas contenir les mêmes bibliothèques",
+    "email.token-invalidated.subject": "Kavita - Votre jeton {{Provider}} a été invalidé et la synchronisation (scrobbling) a été arrêtée",
+    "email.token-invalidated.header": "Votre jeton {{Provider}} a été invalidé en raison d'échecs de rafraîchissement répétés !",
+    "email.token-invalidated.description": "Kavita ne se synchronisera plus avec {{Provider}} jusqu'au renouvellement de votre connexion.",
+    "email.token-invalidated.cta": "RENOUVELER",
+    "email.token-invalidated.fallback-link-label": "Si le bouton ci-dessus ne fonctionne pas, veuillez trouver le lien ici :",
+    "download-over-size-limit": "Le fichier correspondant à cette URL fait plus de 30Mio",
+    "cbl-repo-path-not-found": "{0} n'a pas de correspondance dans le dépôt CBL",
+    "cbl-repo-download-failed": "Impossible de télécharger {0} du dépôt CBL",
+    "github-unavailable": "Github est injoignable, merci de réessayer plus tard",
+    "kobo-sync-disabled": "Kobosync n'est pas activé sur ce serveur"
 }

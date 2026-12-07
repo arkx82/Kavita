@@ -102,7 +102,7 @@ public static partial class Parser
     [GeneratedRegex(@"[^a-zA-Z0-9]")]
     public static partial Regex NonAlphanumericRegex();
 
-    private static readonly Regex ImageRegex = new(ImageFileExtensions,
+    private static readonly Regex ImageRegex = new($"^{ImageFileExtensions}$",
         MatchOptions, RegexTimeout);
     private static readonly Regex ArchiveFileRegex = new(ArchiveFileExtensions,
         MatchOptions, RegexTimeout);
@@ -400,9 +400,9 @@ public static partial class Parser
         new Regex(
             @"^(?<Series>.+?)(?: |_)c(hapter) \d+",
             MatchOptions, RegexTimeout),
-        // Amazing Man Comics issue #25
+        // Amazing Man Comics issue #25, Amazing Man Comics issue #-1
         new Regex(
-            @"^(?<Series>.+?)(?: |_)i(ssue) #\d+",
+            @"^(?<Series>.+?)(?: |_)i(ssue) #-?\d+",
             MatchOptions, RegexTimeout),
         // Batman Wayne Family Adventures - Ep. 001 - Moving In
         new Regex(
@@ -412,9 +412,9 @@ public static partial class Parser
         new Regex(
             @"^(?<Series>.+?)Vol\.?\s?#?(?:\d+)",
             MatchOptions, RegexTimeout),
-        // Batman & Robin the Teen Wonder #0
+        // Batman & Robin the Teen Wonder #0, The Incredible Hulk #-1 (1997)
         new Regex(
-            @"^(?<Series>.*)(?: |_)#\d+",
+            @"^(?<Series>.*)(?: |_)#-?\d+",
             MatchOptions, RegexTimeout),
         // Batman & Catwoman - Trail of the Gun 01, Batman & Grendel (1996) 01 - Devil's Bones, Teen Titans v1 001 (1966-02) (digital) (OkC.O.M.P.U.T.O.-Novus)
         new Regex(
@@ -527,7 +527,7 @@ public static partial class Parser
             MatchOptions, RegexTimeout),
         // Batgirl Vol.2000 #57 (December, 2004)
         new Regex(
-            @"^(?<Series>.+?)(?:\s|_)(v|vol|tome|t)\.?(\s|_)?(?<Volume>\d+)",
+            @"^(?<Series>.+?)(?:\s|_)(v|vol|volume|tome|t)\.?(\s|_)?(?<Volume>\d+)",
             MatchOptions, RegexTimeout),
         // Chinese Volume: 第n卷 -> Volume n, 第n册 -> Volume n, 幽游白书完全版 第03卷 天下 or 阿衰online 第1册
         new Regex(
@@ -565,9 +565,9 @@ public static partial class Parser
         new Regex(
             @"(?<Series>.*(\d{4})?)( |_)(?:\((?<Chapter>\d+) of \d+)",
             MatchOptions, RegexTimeout),
-        // Batman Beyond 04 (of 6) (1999)
+        // Batman Beyond 04 (of 6) (1999). Skips "#-1 (of 3)", so the # rule below keeps the sign
         new Regex(
-            @"(?<Series>.+?)(?<Chapter>\d+)(\s|_|-)?\(of",
+            @"(?<Series>.+?)(?<!#-)(?<Chapter>\d+)(\s|_|-)?\(of",
             MatchOptions, RegexTimeout),
         // Batman Beyond 2.0 001 (2013)
         new Regex(
@@ -577,9 +577,9 @@ public static partial class Parser
         new Regex(
             @"^(?<Series>.+?)(?: |_)v(?<Volume>\d+)(?: |_)(c? ?)(?<Chapter>(\d+(\.\d)?)-?(\d+(\.\d)?)?)(c? ?)",
             MatchOptions, RegexTimeout),
-        // Batman & Robin the Teen Wonder #0
+        // Batman & Robin the Teen Wonder #0, The Incredible Hulk #-1 (1997)
         new Regex(
-            @"^(?<Series>.+?)(?:\s|_)#(?<Chapter>\d+)",
+            @"^(?<Series>.+?)(?:\s|_)#(?<Chapter>-?\d+)",
             MatchOptions, RegexTimeout),
         // Batman 2016 - Chapter 01, Batman 2016 - Issue 01, Batman 2016 - Issue #01, Blade Runner 2019 - Ch. 01
         new Regex(
@@ -621,7 +621,7 @@ public static partial class Parser
         // spawn-123, spawn-chapter-123 (from https://github.com/Girbons/comics-downloader)
         new Regex(
             @"^(?<Series>.+?)-(chapter-)?(?<Chapter>\d+)",
-            MatchOptions, RegexTimeout)
+            MatchOptions, RegexTimeout),
     ];
 
     private static readonly Regex[] MangaChapterRegex =
@@ -858,6 +858,11 @@ public static partial class Parser
 
     private static string FormatValue(string value, bool hasPart)
     {
+        if (value.StartsWith('-'))
+        {
+            return $"-{FormatValue(value[1..], hasPart)}";
+        }
+
         if (!value.Contains('-'))
         {
             return RemoveLeadingZeroes(hasPart ? AddChapterPart(value) : value);
@@ -1148,18 +1153,54 @@ public static partial class Parser
     }
 
     /// <summary>
-    /// Validates that a Path doesn't start with certain blacklisted folders, like __MACOSX, @Recently-Snapshot, etc. and that if a full path, the filename
-    /// doesn't start with ._, which is a metadata file on MACOSX.
+    /// Cover images are skipped by the parsers and never become a file of the series, except in Image libraries
     /// </summary>
-    /// <param name="path"></param>
-    /// <returns></returns>
+    /// <param name="filename">Filename with extension</param>
+    /// <param name="type">Library type</param>
+    public static bool IsSkippedCoverImage(string filename, LibraryType type)
+    {
+        return type != LibraryType.Image && IsCoverImage(filename);
+    }
+
+    // Synology reports @eaDir in several casings (@eadir, @eaDIR)
+    private static readonly HashSet<string> ExcludedFolderNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Synology
+        "@eaDir", "#recycle", "#snapshot",
+        // QNAP
+        "@Recycle", "@Recently-Snapshot", ".@__thumb", ".qpkg",
+        // Samba vfs_recycle default repository (TrueNAS, OpenMediaVault)
+        ".recycle",
+        // ZFS and snapper snapshots hold a full copy of the library each
+        ".zfs", ".snapshots",
+        // Windows
+        "$RECYCLE.BIN", "System Volume Information",
+        // macOS
+        "__MACOSX", ".Trashes", ".Spotlight-V100", ".fseventsd", ".TemporaryItems", ".DocumentRevisions-V100", ".AppleDouble",
+        // Linux
+        "lost+found", ".Trash",
+        // Syncthing
+        ".stversions", ".stfolder",
+        // WD My Cloud
+        ".wdmc",
+        // Readers
+        ".caltrash", ".yacreaderlibrary",
+    };
+
+    /// <summary>
+    /// A NAS, OS, sync or reader folder that never holds library files
+    /// </summary>
+    public static bool IsExcludedFolderName(string name)
+    {
+        return ExcludedFolderNames.Contains(name)
+               || name.StartsWith(MacOsMetadataFileStartsWith, StringComparison.Ordinal)
+               || name.StartsWith(".Trash-", StringComparison.OrdinalIgnoreCase);
+    }
+
+
     public static bool HasBlacklistedFolderInPath(string path)
     {
-        return path.Contains("__MACOSX") || path.StartsWith("@Recently-Snapshot") || path.StartsWith("@recycle")
-               || path.StartsWith("._") || Path.GetFileName(path).StartsWith("._") || path.Contains(".qpkg")
-               || path.StartsWith("#recycle")
-               || path.Contains(".yacreaderlibrary")
-               || path.Contains(".caltrash");
+        return path.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries).Any(IsExcludedFolderName);
     }
 
 
@@ -1229,21 +1270,6 @@ public static partial class Parser
     private static string ReplaceUnderscores(string name)
     {
         return string.IsNullOrEmpty(name) ? string.Empty : name.Replace('_', ' ');
-    }
-
-    public static string? ExtractFilename(string fileUrl)
-    {
-        var matches = CssImageUrlRegex.Matches(fileUrl);
-        foreach (Match match in matches)
-        {
-            if (!match.Success) continue;
-
-            // NOTE: This is failing for //localhost:5000/api/book/29919/book-resources?file=OPS/images/tick1.jpg
-            var importFile = match.Groups["Filename"].Value;
-            if (!importFile.Contains('?')) return importFile;
-        }
-
-        return null;
     }
 
     /// <summary>
